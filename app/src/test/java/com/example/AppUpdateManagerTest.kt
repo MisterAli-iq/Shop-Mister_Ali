@@ -1,0 +1,191 @@
+package com.example
+
+import android.content.Context
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.AppUpdateCheckState
+import com.example.data.AppUpdateManager
+import com.example.data.AppUpdateReleaseInfo
+import com.example.ui.screens.SettingsUpdatesSection
+import com.example.ui.theme.MrAliStoreTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class AppUpdateManagerTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Before
+    fun setUp() {
+        AppUpdateManager.resetStateForTests()
+    }
+
+    @Test
+    fun `semantic version comparison handles multi-digit numbers and v prefixes`() {
+        assertTrue(AppUpdateManager.isRemoteVersionNewer("1.2", "1.10"))
+        assertTrue(AppUpdateManager.isRemoteVersionNewer("1.0", "v1.0.1"))
+        assertTrue(AppUpdateManager.isRemoteVersionNewer("v1.9.9", "V2.0"))
+        assertFalse(AppUpdateManager.isRemoteVersionNewer("1.10", "1.2"))
+        assertFalse(AppUpdateManager.isRemoteVersionNewer("1.0", "v1.0.0"))
+        assertEquals(0, AppUpdateManager.compareSemanticVersions("v1.2.0", "1.2"))
+    }
+
+    @Test
+    fun `parseReleaseJson ignores drafts and picks first valid https apk asset`() {
+        val draftJson = """
+            {
+              "draft": true,
+              "tag_name": "v2.0",
+              "name": "Draft Release",
+              "assets": []
+            }
+        """.trimIndent()
+        assertNull(AppUpdateManager.parseReleaseJson(draftJson))
+
+        val validJson = """
+            {
+              "draft": false,
+              "tag_name": "v1.5",
+              "name": "MrAliStore v1.5",
+              "body": "تحسينات في الأداء",
+              "published_at": "2026-12-31T10:00:00Z",
+              "html_url": "https://github.com/MisterAli-iq/MrAliStore/releases/tag/v1.5",
+              "assets": [
+                {
+                  "name": "checksums.txt",
+                  "size": 120,
+                  "browser_download_url": "https://github.com/MisterAli-iq/MrAliStore/releases/download/v1.5/checksums.txt"
+                },
+                {
+                  "name": "evil.apk",
+                  "size": 999,
+                  "browser_download_url": "http://example.com/evil.apk"
+                },
+                {
+                  "name": "MrAliStore-v1.5.apk",
+                  "size": 12582912,
+                  "browser_download_url": "https://github.com/MisterAli-iq/MrAliStore/releases/download/v1.5/MrAliStore-v1.5.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = AppUpdateManager.parseReleaseJson(validJson)
+        assertNotNull(parsed)
+        assertEquals("1.5", parsed!!.versionName)
+        assertEquals("MrAliStore-v1.5.apk", parsed.apkFileName)
+        assertEquals(12582912L, parsed.apkSizeBytes)
+        assertTrue(parsed.apkDownloadUrl.startsWith("https://github.com/"))
+        assertEquals("12.0 MB", AppUpdateManager.formatApkSize(parsed.apkSizeBytes))
+    }
+
+    @Test
+    fun `auto check preference persists in SharedPreferences`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertTrue(AppUpdateManager.isAutoCheckEnabled(context))
+        AppUpdateManager.setAutoCheckEnabled(context, false)
+        assertFalse(AppUpdateManager.isAutoCheckEnabled(context))
+        AppUpdateManager.setAutoCheckEnabled(context, true)
+        assertTrue(AppUpdateManager.isAutoCheckEnabled(context))
+    }
+
+    @Test
+    fun `SettingsUpdatesSection is collapsed by default and expands to show update available UI`() {
+        val release = AppUpdateReleaseInfo(
+            tagName = "v1.2",
+            versionName = "1.2",
+            title = "MrAliStore v1.2",
+            changelog = "ميزة التحديثات الجديدة",
+            publishedAtIso = "2026-12-31T00:00:00Z",
+            apkDownloadUrl = "https://github.com/MisterAli-iq/MrAliStore/releases/download/v1.2/MrAliStore-v1.2.apk",
+            apkFileName = "MrAliStore-v1.2.apk",
+            apkSizeBytes = 10_485_760L,
+            releasePageUrl = AppUpdateManager.RELEASES_PAGE_URL
+        )
+
+        var downloadClickedUrl: String? = null
+        var autoToggleValue: Boolean? = null
+
+        composeRule.setContent {
+            MrAliStoreTheme {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    SettingsUpdatesSection(
+                        updateState = AppUpdateCheckState.UpdateAvailable(
+                            currentVersionName = "1.0",
+                            release = release,
+                            checkedAtMillis = System.currentTimeMillis()
+                        ),
+                        autoCheckEnabled = true,
+                        lastCheckedAtMillis = System.currentTimeMillis(),
+                        onCheckNow = {},
+                        onDownloadUpdate = { downloadClickedUrl = it },
+                        onOpenReleasesPage = {},
+                        onToggleAutoCheck = { autoToggleValue = it },
+                        currentVersionName = "1.0",
+                        currentVersionCode = 1
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        // Header and badge visible while collapsed
+        composeRule.onNodeWithTag("settings_updates_status_badge", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("تحديث v1.2", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_updates_download_button").assertDoesNotExist()
+
+        // Expand section
+        composeRule.onNodeWithTag("settings_updates_header").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("settings_updates_available_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_updates_download_button").performScrollTo().performClick()
+        assertEquals(release.apkDownloadUrl, downloadClickedUrl)
+
+        composeRule.onNodeWithTag("settings_updates_auto_switch").performScrollTo().performClick()
+        assertEquals(false, autoToggleValue)
+    }
+
+    @Test
+    fun `SettingsUpdatesSection renders UpToDate and Error states cleanly`() {
+        composeRule.setContent {
+            MrAliStoreTheme {
+                SettingsUpdatesSection(
+                    updateState = AppUpdateCheckState.Error("لا توجد إصدارات منشورة بعد"),
+                    autoCheckEnabled = true,
+                    lastCheckedAtMillis = 0L,
+                    onCheckNow = {},
+                    onDownloadUpdate = {},
+                    onOpenReleasesPage = {},
+                    onToggleAutoCheck = {},
+                    initiallyExpanded = true
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_updates_error_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_updates_open_releases_button").assertIsDisplayed()
+    }
+}

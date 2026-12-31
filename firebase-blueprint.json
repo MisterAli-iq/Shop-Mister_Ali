@@ -1,0 +1,354 @@
+{
+  "entities": {
+    "StoreApp": {
+      "title": "StoreApp",
+      "description": "An application published in Mr. Ali Store.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the store owner who created this app"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the application"
+        },
+        "category": {
+          "type": "string",
+          "description": "Category label in Arabic"
+        },
+        "packageName": {
+          "type": "string",
+          "description": "Optional Android package name for self-update or external update checking"
+        },
+        "shortDescription": {
+          "type": "string",
+          "description": "Short summary description"
+        },
+        "fullDescription": {
+          "type": "string",
+          "description": "Full detailed description"
+        },
+        "features": {
+          "type": "array",
+          "description": "List of key features (up to 15 strings)"
+        },
+        "iconUrl": {
+          "type": "string",
+          "description": "HTTPS URL or compact base64 data URI for the app icon"
+        },
+        "latestVersionId": {
+          "type": "string",
+          "description": "Document ID of the latest version"
+        },
+        "latestVersionName": {
+          "type": "string",
+          "description": "Latest version string (e.g., 1.2.0)"
+        },
+        "latestVersionCode": {
+          "type": "integer",
+          "description": "Monotonic version code (>= 1)"
+        },
+        "latestApkUrl": {
+          "type": "string",
+          "description": "Direct HTTPS APK URL when storageType is url"
+        },
+        "latestApkStorageType": {
+          "type": "string",
+          "enum": ["url", "chunks"],
+          "description": "Where the APK binary is stored"
+        },
+        "latestApkFileName": {
+          "type": "string",
+          "description": "Suggested APK file name"
+        },
+        "latestApkSizeBytes": {
+          "type": "integer",
+          "description": "Size of latest APK in bytes"
+        },
+        "latestReleaseNotes": {
+          "type": "string",
+          "description": "Release notes for latest version"
+        },
+        "versionsCount": {
+          "type": "integer",
+          "description": "Total number of versions published"
+        },
+        "downloadsCount": {
+          "type": "integer",
+          "description": "Total cumulative downloads"
+        },
+        "published": {
+          "type": "boolean",
+          "description": "True when visible to visitors, false when hidden by owner"
+        },
+        "storeSelfApp": {
+          "type": "boolean",
+          "description": "True if this entry represents the Mr. Ali Store app itself"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of initial publish (FieldValue.serverTimestamp())"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last metadata update (FieldValue.serverTimestamp())"
+        },
+        "lastVersionAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest version release (FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "category",
+        "packageName",
+        "shortDescription",
+        "fullDescription",
+        "features",
+        "iconUrl",
+        "latestVersionId",
+        "latestVersionName",
+        "latestVersionCode",
+        "latestApkUrl",
+        "latestApkStorageType",
+        "latestApkFileName",
+        "latestApkSizeBytes",
+        "latestReleaseNotes",
+        "versionsCount",
+        "downloadsCount",
+        "published",
+        "storeSelfApp",
+        "createdAt",
+        "updatedAt",
+        "lastVersionAt"
+      ]
+    },
+    "AppVersion": {
+      "title": "AppVersion",
+      "description": "A specific release version in an app's version history.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner UID"
+        },
+        "appPublished": {
+          "type": "boolean",
+          "description": "Denormalized visibility flag matching parent StoreApp.published"
+        },
+        "versionName": {
+          "type": "string",
+          "description": "Semantic version name"
+        },
+        "versionCode": {
+          "type": "integer",
+          "description": "Integer version code"
+        },
+        "releaseNotes": {
+          "type": "string",
+          "description": "Changelog and update notes"
+        },
+        "apkUrl": {
+          "type": "string",
+          "description": "Direct HTTPS APK URL if storageType is url"
+        },
+        "storageType": {
+          "type": "string",
+          "enum": ["url", "chunks"],
+          "description": "Storage mechanism for this version"
+        },
+        "fileName": {
+          "type": "string",
+          "description": "File name for download"
+        },
+        "fileSizeBytes": {
+          "type": "integer",
+          "description": "File size in bytes"
+        },
+        "chunksCount": {
+          "type": "integer",
+          "description": "Number of Firestore binary chunks if storageType is chunks"
+        },
+        "downloadsCount": {
+          "type": "integer",
+          "description": "Number of downloads for this version"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of release (FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "ownerId",
+        "appPublished",
+        "versionName",
+        "versionCode",
+        "releaseNotes",
+        "apkUrl",
+        "storageType",
+        "fileName",
+        "fileSizeBytes",
+        "chunksCount",
+        "downloadsCount",
+        "createdAt"
+      ]
+    },
+    "AppScreenshot": {
+      "title": "AppScreenshot",
+      "description": "A screenshot image associated with a StoreApp.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner UID"
+        },
+        "appPublished": {
+          "type": "boolean",
+          "description": "Denormalized visibility flag matching parent StoreApp.published"
+        },
+        "imageUrl": {
+          "type": "string",
+          "description": "HTTPS URL or compressed base64 data URI"
+        },
+        "sortOrder": {
+          "type": "integer",
+          "description": "Display order in gallery"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "ownerId",
+        "appPublished",
+        "imageUrl",
+        "sortOrder",
+        "createdAt"
+      ]
+    },
+    "ApkChunk": {
+      "title": "ApkChunk",
+      "description": "An ordered base64 slice of an uploaded APK binary.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner UID"
+        },
+        "appPublished": {
+          "type": "boolean",
+          "description": "Denormalized visibility flag"
+        },
+        "chunkIndex": {
+          "type": "integer",
+          "description": "Zero-based chunk order index"
+        },
+        "data": {
+          "type": "string",
+          "description": "Base64-encoded binary slice"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "ownerId",
+        "appPublished",
+        "chunkIndex",
+        "data",
+        "createdAt"
+      ]
+    },
+    "DeviceDownload": {
+      "title": "DeviceDownload",
+      "description": "Immutable per-device download receipt ensuring each device counts at most once per app.",
+      "type": "object",
+      "properties": {
+        "deviceHash": {
+          "type": "string",
+          "description": "SHA-256 hash of the app-scoped device identifier"
+        },
+        "appPublished": {
+          "type": "boolean",
+          "description": "Always true when recorded on a published app"
+        },
+        "firstVersionId": {
+          "type": "string",
+          "description": "Version document ID of the first counted download"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "deviceHash",
+        "appPublished",
+        "firstVersionId",
+        "createdAt"
+      ]
+    },
+    "StoreModerator": {
+      "title": "StoreModerator",
+      "description": "An approved publisher email authorized by the store owner to publish and manage apps.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Lowercase Gmail/Google email address matching the document ID"
+        },
+        "addedByUid": {
+          "type": "string",
+          "description": "UID of the primary store owner who granted access"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "email",
+        "addedByUid",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/apps/{appId}": {
+      "schema": { "$ref": "#/entities/StoreApp" },
+      "description": "Root collection of applications in Mr. Ali Store"
+    },
+    "/apps/{appId}/versions/{versionId}": {
+      "schema": { "$ref": "#/entities/AppVersion" },
+      "description": "Release version history for a StoreApp"
+    },
+    "/apps/{appId}/screenshots/{screenshotId}": {
+      "schema": { "$ref": "#/entities/AppScreenshot" },
+      "description": "Gallery screenshots for a StoreApp"
+    },
+    "/apps/{appId}/versions/{versionId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/ApkChunk" },
+      "description": "Ordered binary chunks for cloud-hosted APK uploads"
+    },
+    "/apps/{appId}/deviceDownloads/{deviceHash}": {
+      "schema": { "$ref": "#/entities/DeviceDownload" },
+      "description": "Immutable per-device download receipts preventing duplicate counts from the same device"
+    },
+    "/moderators/{emailKey}": {
+      "schema": { "$ref": "#/entities/StoreModerator" },
+      "description": "Owner-managed allowlist of verified moderator emails permitted to publish apps"
+    }
+  }
+}

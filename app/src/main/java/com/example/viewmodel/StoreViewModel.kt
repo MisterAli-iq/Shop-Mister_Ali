@@ -1,0 +1,904 @@
+package com.example.viewmodel
+
+import android.content.Context
+import android.net.Uri
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
+import com.example.config.StoreConfig
+import com.example.data.AppScreenshot
+import com.example.data.AppVersion
+import com.example.data.DeveloperAuthManager
+import com.example.data.DownloadStatus
+import com.example.data.FavoriteUpdateNotifier
+import com.example.data.InAppDownloadItem
+import com.example.data.LiveUpdateCheckResult
+import com.example.data.LocalDownloadRecord
+import com.example.data.LocalStorePreferences
+import com.example.data.MediaAndApkProcessor
+import com.example.data.SortOption
+import com.example.data.StoreApp
+import com.example.data.StoreModerator
+import com.example.data.StoreRepository
+import com.example.data.UiState
+import com.example.data.UserStorePreferences
+import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+private const val VM_TAG = "StoreViewModel"
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class StoreViewModel(
+    private val repository: StoreRepository,
+    private val localPrefs: LocalStorePreferences,
+    private val databaseId: String
+) : ViewModel() {
+
+    val databaseIdValue: String get() = databaseId
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    val userPreferences: StateFlow<UserStorePreferences> = localPrefs.preferencesFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = UserStorePreferences()
+        )
+
+    val appsState: StateFlow<UiState<List<StoreApp>>> = repository.observePublishedApps()
+        .map<List<StoreApp>, UiState<List<StoreApp>>> { UiState.Success(it) }
+        .catch { error ->
+            val firestoreError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            val rootError = firestoreError ?: error
+            Log.w(VM_TAG, "Error observing apps", rootError)
+            emit(UiState.Error(rootError.localizedMessage ?: "تعذر تحميل التطبيقات من المتجر."))
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = UiState.Loading
+        )
+
+    // Live Google Sign-In state from FirebaseAuth
+    val currentUser: StateFlow<FirebaseUser?> = callbackFlow {
+        val auth = Firebase.auth
+        trySend(auth.currentUser)
+        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            trySend(firebaseAuth.currentUser)
+        }
+        auth.addAuthStateListener(listener)
+        awaitClose { auth.removeAuthStateListener(listener) }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = Firebase.auth.currentUser
+    )
+
+    val isPrimaryOwner: StateFlow<Boolean> = currentUser
+        .map { user -> DeveloperAuthManager.isPrimaryOwner(user) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = DeveloperAuthManager.isPrimaryOwner(Firebase.auth.currentUser)
+        )
+
+    val isApprovedModerator: StateFlow<Boolean> = currentUser
+        .flatMapLatest { user ->
+            if (user == null || DeveloperAuthManager.isPrimaryOwner(user)) {
+                flowOf(false)
+            } else {
+                val verifiedEmail = DeveloperAuthManager.normalizedVerifiedEmail(user)
+                if (verifiedEmail == null) flowOf(false)
+                else repository.observeIsModerator(verifiedEmail)
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = false
+        )
+
+    val canPublish: StateFlow<Boolean> = combine(
+        isPrimaryOwner,
+        isApprovedModerator
+    ) { owner, mod -> owner || mod }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = DeveloperAuthManager.isPrimaryOwner(Firebase.auth.currentUser)
+        )
+
+    val moderatorsState: StateFlow<UiState<List<StoreModerator>>> = isPrimaryOwner
+        .flatMapLatest { owner ->
+            if (!owner) {
+                flowOf(UiState.Success(emptyList()))
+            } else {
+                repository.observeModerators()
+                    .map<List<StoreModerator>, UiState<List<StoreModerator>>> { UiState.Success(it) }
+                    .catch { error ->
+                        val firestoreError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (firestoreError == null && error is CancellationException) throw error
+                        val rootError = firestoreError ?: error
+                        Log.w(VM_TAG, "Error observing moderators", rootError)
+                        emit(UiState.Error(rootError.localizedMessage ?: "تعذر تحميل قائمة المشرفين."))
+                    }
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = UiState.Success(emptyList())
+        )
+
+    val developerAppsState: StateFlow<UiState<List<StoreApp>>> = canPublish
+        .flatMapLatest { authorized ->
+            if (!authorized) {
+                flowOf(UiState.Success(emptyList()))
+            } else {
+                repository.observeAllAppsForDeveloper()
+                    .map<List<StoreApp>, UiState<List<StoreApp>>> { list ->
+                        UiState.Success(
+                            list.sortedByDescending { it.updatedAt ?: it.createdAt ?: Timestamp(0, 0) }
+                        )
+                    }
+                    .catch { error ->
+                        val firestoreError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (firestoreError == null && error is CancellationException) throw error
+                        val rootError = firestoreError ?: error
+                        Log.w(VM_TAG, "Error observing publisher apps", rootError)
+                        emit(UiState.Error(rootError.localizedMessage ?: "تعذر تحميل تطبيقات النشر."))
+                    }
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = UiState.Loading
+        )
+
+    private val _editingAppId = MutableStateFlow<String?>(null)
+    val editingAppScreenshots: StateFlow<List<AppScreenshot>> = combine(
+        canPublish,
+        _editingAppId
+    ) { authorized, appId -> authorized to appId }
+        .flatMapLatest { (authorized, appId) ->
+            if (!authorized || appId.isNullOrBlank()) flowOf(emptyList())
+            else repository.observeScreenshots(appId, includeHidden = true).catch { emit(emptyList()) }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = emptyList()
+        )
+
+    private val _developerUploadProgress = MutableStateFlow<Pair<String, Float>?>(null)
+    val developerUploadProgress: StateFlow<Pair<String, Float>?> = _developerUploadProgress.asStateFlow()
+
+    private val _isDeveloperBusy = MutableStateFlow(false)
+    val isDeveloperBusy: StateFlow<Boolean> = _isDeveloperBusy.asStateFlow()
+
+    private val _favoritesOnly = MutableStateFlow(false)
+    val favoritesOnly: StateFlow<Boolean> = _favoritesOnly.asStateFlow()
+
+    val filteredPublicApps: StateFlow<UiState<List<StoreApp>>> = combine(
+        appsState,
+        searchQuery,
+        userPreferences,
+        favoritesOnly
+    ) { state, query, prefs, onlyFavs ->
+        when (state) {
+            is UiState.Loading -> UiState.Loading
+            is UiState.Error -> state
+            is UiState.Success -> {
+                val visibleApps = state.data.filter { app ->
+                    app.published && (!onlyFavs || app.id in prefs.favoriteAppIds)
+                }
+                val q = query.trim().lowercase()
+                val matched = visibleApps.filter { app ->
+                    q.isEmpty() ||
+                        app.name.lowercase().contains(q) ||
+                        app.shortDescription.lowercase().contains(q) ||
+                        app.fullDescription.lowercase().contains(q) ||
+                        app.category.lowercase().contains(q) ||
+                        app.packageName.lowercase().contains(q)
+                }
+                val sorted = when (prefs.selectedSort) {
+                    SortOption.NEWEST -> matched.sortedByDescending {
+                        it.createdAt ?: Timestamp(0, 0)
+                    }
+                    SortOption.MOST_DOWNLOADED -> matched.sortedWith(
+                        compareByDescending<StoreApp> { it.downloadsCount }
+                            .thenByDescending { it.createdAt ?: Timestamp(0, 0) }
+                    )
+                    SortOption.RECENTLY_UPDATED -> matched.sortedByDescending {
+                        it.lastVersionAt ?: it.updatedAt ?: it.createdAt ?: Timestamp(0, 0)
+                    }
+                }
+                UiState.Success(sorted)
+            }
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = UiState.Loading
+    )
+
+    val appsWithAvailableUpdates: StateFlow<List<Pair<StoreApp, LocalDownloadRecord>>> = combine(
+        appsState,
+        userPreferences
+    ) { state, prefs ->
+        if (state !is UiState.Success) return@combine emptyList()
+        state.data.filter { it.published }.mapNotNull { app ->
+            val rec = prefs.downloadedVersions[app.id] ?: return@mapNotNull null
+            val hasNewer = app.latestVersionCode > rec.versionCode ||
+                StoreConfig.compareSemanticVersions(app.latestVersionName, rec.versionName) > 0
+            if (hasNewer) app to rec else null
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = emptyList()
+    )
+
+    val storeSelfUpdateApp: StateFlow<StoreApp?> = appsState
+        .map { state ->
+            if (state !is UiState.Success) return@map null
+            val selfEntry = state.data.firstOrNull { app ->
+                app.published && (
+                    app.storeSelfApp ||
+                        app.packageName.equals(BuildConfig.APPLICATION_ID, ignoreCase = true)
+                    )
+            } ?: return@map null
+            val isNewer = selfEntry.latestVersionCode > BuildConfig.VERSION_CODE.toLong() ||
+                StoreConfig.compareSemanticVersions(selfEntry.latestVersionName, BuildConfig.VERSION_NAME) > 0
+            if (isNewer) selfEntry else null
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = null
+        )
+
+    private val _selectedAppId = MutableStateFlow<String?>(null)
+
+    val selectedApp: StateFlow<StoreApp?> = _selectedAppId
+        .flatMapLatest { appId ->
+            if (appId.isNullOrBlank()) flowOf(null)
+            else repository.observeApp(appId).catch { emit(null) }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = null
+        )
+
+    val selectedAppVersions: StateFlow<List<AppVersion>> = _selectedAppId
+        .flatMapLatest { appId ->
+            if (appId.isNullOrBlank()) flowOf(emptyList())
+            else repository.observeVersions(appId).catch { emit(emptyList()) }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = emptyList()
+        )
+
+    val selectedAppScreenshots: StateFlow<List<AppScreenshot>> = _selectedAppId
+        .flatMapLatest { appId ->
+            if (appId.isNullOrBlank()) flowOf(emptyList())
+            else repository.observeScreenshots(appId).catch { emit(emptyList()) }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = emptyList()
+        )
+
+    // Active in-app downloads keyed by downloadId ("${appId}_${versionId}")
+    private val _activeDownloads = MutableStateFlow<Map<String, InAppDownloadItem>>(emptyMap())
+    private val activeJobs = mutableMapOf<String, Job>()
+
+    val allDownloads: StateFlow<List<InAppDownloadItem>> = combine(
+        _activeDownloads,
+        userPreferences
+    ) { activeMap, prefs ->
+        val activeList = activeMap.values.sortedByDescending { it.updatedAtMillis }
+        val activeIds = activeMap.keys
+        val historyList = prefs.downloadHistory.filterNot { it.id in activeIds }
+        activeList + historyList
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = emptyList()
+    )
+
+    val activeProgressByVersionId: StateFlow<Map<String, Float>> = _activeDownloads
+        .map { map ->
+            map.values
+                .filter { it.status == DownloadStatus.DOWNLOADING }
+                .associate { it.versionId to it.progress }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = emptyMap()
+        )
+
+    val activeDownloadCount: StateFlow<Int> = _activeDownloads
+        .map { map -> map.values.count { it.status == DownloadStatus.DOWNLOADING } }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = 0
+        )
+
+    private val _liveUpdateCheckState = MutableStateFlow<UiState<LiveUpdateCheckResult>?>(null)
+    val liveUpdateCheckState: StateFlow<UiState<LiveUpdateCheckResult>?> = _liveUpdateCheckState.asStateFlow()
+
+    private val _snackbarMessage = MutableStateFlow<String?>(null)
+    val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    fun consumeSnackbar() {
+        _snackbarMessage.value = null
+    }
+
+    fun showMessage(message: String) {
+        _snackbarMessage.value = message
+    }
+
+    fun setSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun selectSort(sortOption: SortOption) {
+        viewModelScope.launch { localPrefs.setSelectedSort(sortOption) }
+    }
+
+    fun selectApp(appId: String?) {
+        _selectedAppId.value = appId
+        _liveUpdateCheckState.value = null
+    }
+
+    // --- FAVORITES & UPDATE NOTIFICATIONS ---
+
+    fun toggleFavoritesOnly() {
+        _favoritesOnly.update { !it }
+    }
+
+    fun clearFavoritesFilter() {
+        _favoritesOnly.value = false
+    }
+
+    fun toggleFavorite(context: Context, app: StoreApp) {
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            val added = localPrefs.toggleFavoriteApp(app.id)
+            _snackbarMessage.value = if (added) {
+                "تمت إضافة «${app.name}» إلى المفضلة — سيصلك إشعار عند توفر تحديث"
+            } else {
+                "تمت إزالة «${app.name}» من المفضلة"
+            }
+            if (added) {
+                checkAndNotifyFavoriteUpdates(appContext)
+            }
+        }
+    }
+
+    fun checkAndNotifyFavoriteUpdates(context: Context) {
+        val appContext = context.applicationContext
+        val apps = (appsState.value as? UiState.Success)?.data ?: return
+        val prefs = userPreferences.value
+        if (prefs.favoriteAppIds.isEmpty()) return
+
+        viewModelScope.launch {
+            for (app in apps) {
+                if (!app.published || app.id !in prefs.favoriteAppIds) continue
+                val localRec = prefs.downloadedVersions[app.id]
+                val hasUpdate = FavoriteUpdateNotifier.isInstalledAndHasUpdate(
+                    context = appContext,
+                    app = app,
+                    localRecord = localRec
+                )
+                if (!hasUpdate) continue
+
+                val key = FavoriteUpdateNotifier.updateNotificationKey(app)
+                if (key in prefs.notifiedFavoriteUpdateKeys) continue
+
+                val posted = FavoriteUpdateNotifier.postFavoriteUpdateNotification(appContext, app)
+                if (posted) {
+                    localPrefs.markFavoriteUpdateNotified(key)
+                }
+            }
+        }
+    }
+
+    // --- PUBLISHER & MODERATOR CONTROLS ---
+
+    fun setEditingAppId(appId: String?) {
+        _editingAppId.value = appId
+    }
+
+    fun addModerator(rawEmail: String) {
+        if (_isDeveloperBusy.value) return
+        viewModelScope.launch {
+            _isDeveloperBusy.value = true
+            val result = repository.addModerator(rawEmail)
+            _isDeveloperBusy.value = false
+            result.fold(
+                onSuccess = { addedEmail ->
+                    _snackbarMessage.value = "تمت إضافة المشرف ($addedEmail) بنجاح ✓"
+                },
+                onFailure = { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "تعذر إضافة المشرف."
+                }
+            )
+        }
+    }
+
+    fun removeModerator(emailLower: String) {
+        if (_isDeveloperBusy.value) return
+        viewModelScope.launch {
+            _isDeveloperBusy.value = true
+            val result = repository.removeModerator(emailLower)
+            _isDeveloperBusy.value = false
+            result.fold(
+                onSuccess = {
+                    _snackbarMessage.value = "تمت إزالة صلاحية النشر من ($emailLower)"
+                },
+                onFailure = { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "تعذر إزالة المشرف."
+                }
+            )
+        }
+    }
+
+    fun publishNewApp(
+        context: Context,
+        name: String,
+        description: String,
+        packageName: String,
+        iconDataUri: String,
+        versionName: String,
+        versionCode: Long,
+        apkUri: Uri?,
+        directApkUrl: String,
+        fileName: String,
+        fileSizeBytes: Long,
+        screenshotDataUris: List<String>,
+        onSuccess: () -> Unit
+    ) {
+        if (_isDeveloperBusy.value) return
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            _isDeveloperBusy.value = true
+            _developerUploadProgress.value = "جاري تجهيز النشر..." to 0.04f
+            val result = repository.publishNewApp(
+                context = appContext,
+                name = name,
+                description = description,
+                category = "تطبيقات",
+                packageName = packageName,
+                iconDataUri = iconDataUri,
+                versionName = versionName,
+                versionCode = versionCode,
+                apkUri = apkUri,
+                directApkUrl = directApkUrl,
+                fileName = fileName,
+                fileSizeBytes = fileSizeBytes,
+                screenshotDataUris = screenshotDataUris,
+                onProgress = { stage, frac ->
+                    _developerUploadProgress.value = stage to frac
+                }
+            )
+            _isDeveloperBusy.value = false
+            _developerUploadProgress.value = null
+            result.fold(
+                onSuccess = {
+                    _snackbarMessage.value = "تم نشر «$name» في المتجر بنجاح ✓"
+                    onSuccess()
+                },
+                onFailure = { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "تعذر نشر التطبيق."
+                }
+            )
+        }
+    }
+
+    fun saveAppEdits(
+        app: StoreApp,
+        name: String,
+        description: String,
+        iconDataUri: String,
+        newScreenshotDataUris: List<String>,
+        screenshotIdsToRemove: List<String>,
+        onSuccess: () -> Unit
+    ) {
+        if (_isDeveloperBusy.value) return
+        viewModelScope.launch {
+            _isDeveloperBusy.value = true
+            _developerUploadProgress.value = "جاري حفظ التعديلات..." to 0.2f
+            val result = repository.updateAppDetails(
+                app = app,
+                name = name,
+                description = description,
+                iconDataUri = iconDataUri,
+                newScreenshotDataUris = newScreenshotDataUris,
+                screenshotIdsToRemove = screenshotIdsToRemove,
+                onProgress = { stage, frac ->
+                    _developerUploadProgress.value = stage to frac
+                }
+            )
+            _isDeveloperBusy.value = false
+            _developerUploadProgress.value = null
+            result.fold(
+                onSuccess = {
+                    _snackbarMessage.value = "تم حفظ تعديلات «$name» ✓"
+                    onSuccess()
+                },
+                onFailure = { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "تعذر حفظ التعديلات."
+                }
+            )
+        }
+    }
+
+    fun publishAppVersionUpdate(
+        context: Context,
+        app: StoreApp,
+        versionName: String,
+        versionCode: Long,
+        releaseNotes: String,
+        apkUri: Uri?,
+        directApkUrl: String,
+        fileName: String,
+        fileSizeBytes: Long,
+        updatedIconDataUri: String?
+    ) {
+        if (_isDeveloperBusy.value) return
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            _isDeveloperBusy.value = true
+            _developerUploadProgress.value = "جاري رفع التحديث..." to 0.05f
+            val result = repository.publishAppVersionUpdate(
+                context = appContext,
+                app = app,
+                versionName = versionName,
+                versionCode = versionCode,
+                releaseNotes = releaseNotes,
+                apkUri = apkUri,
+                directApkUrl = directApkUrl,
+                fileName = fileName,
+                fileSizeBytes = fileSizeBytes,
+                updatedIconDataUri = updatedIconDataUri,
+                onProgress = { stage, frac ->
+                    _developerUploadProgress.value = stage to frac
+                }
+            )
+            _isDeveloperBusy.value = false
+            _developerUploadProgress.value = null
+            result.fold(
+                onSuccess = {
+                    _snackbarMessage.value = "تم نشر الإصدار $versionName لتطبيق «${app.name}» ✓"
+                },
+                onFailure = { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "تعذر نشر التحديث."
+                }
+            )
+        }
+    }
+
+    fun toggleAppPublished(app: StoreApp) {
+        if (_isDeveloperBusy.value) return
+        viewModelScope.launch {
+            _isDeveloperBusy.value = true
+            val newState = !app.published
+            val result = repository.setAppPublished(app.id, newState)
+            _isDeveloperBusy.value = false
+            result.fold(
+                onSuccess = {
+                    _snackbarMessage.value = if (newState) {
+                        "تم إظهار «${app.name}» في المتجر ✓"
+                    } else {
+                        "تم إخفاء «${app.name}» من المتجر"
+                    }
+                },
+                onFailure = { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "تعذر تغيير حالة الظهور."
+                }
+            )
+        }
+    }
+
+    fun deleteApp(app: StoreApp) {
+        if (_isDeveloperBusy.value) return
+        viewModelScope.launch {
+            _isDeveloperBusy.value = true
+            val result = repository.deleteApp(app.id)
+            _isDeveloperBusy.value = false
+            result.fold(
+                onSuccess = {
+                    _snackbarMessage.value = "تم حذف «${app.name}» نهائياً"
+                },
+                onFailure = { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "تعذر حذف التطبيق."
+                }
+            )
+        }
+    }
+
+    // --- LIVE UPDATE CHECK & IN-APP DOWNLOADS ---
+
+    fun testLiveUpdateEndpoint(app: StoreApp) {
+        val endpoint = StoreConfig.appUpdateCheckUrl(databaseId, app.id)
+        val localVer = userPreferences.value.downloadedVersions[app.id]?.versionName
+            ?: if (app.storeSelfApp || app.packageName == BuildConfig.APPLICATION_ID) BuildConfig.VERSION_NAME else ""
+        viewModelScope.launch {
+            _liveUpdateCheckState.value = UiState.Loading
+            val res = MediaAndApkProcessor.checkUpdateFromEndpoint(endpoint, localVer, app.id)
+            res.fold(
+                onSuccess = { _liveUpdateCheckState.value = UiState.Success(it) },
+                onFailure = { err ->
+                    _liveUpdateCheckState.value = UiState.Error(
+                        err.localizedMessage ?: "تعذر فحص رابط التحديث."
+                    )
+                }
+            )
+        }
+    }
+
+    fun downloadVersion(
+        context: Context,
+        app: StoreApp,
+        versionId: String,
+        versionName: String,
+        versionCode: Long,
+        storageType: String,
+        apkUrl: String,
+        fileName: String,
+        expectedSizeBytes: Long = app.latestApkSizeBytes
+    ) {
+        startInAppDownload(
+            context = context,
+            appId = app.id,
+            appName = app.name,
+            appIconUrl = app.iconUrl,
+            versionId = versionId.ifBlank { "latest" },
+            versionName = versionName,
+            versionCode = versionCode,
+            storageType = storageType,
+            apkUrl = apkUrl,
+            fileName = fileName.ifBlank { "${app.name}_v$versionName.apk" },
+            expectedSizeBytes = expectedSizeBytes
+        )
+    }
+
+    fun retryDownload(context: Context, item: InAppDownloadItem) {
+        startInAppDownload(
+            context = context,
+            appId = item.appId,
+            appName = item.appName,
+            appIconUrl = item.appIconUrl,
+            versionId = item.versionId,
+            versionName = item.versionName,
+            versionCode = item.versionCode,
+            storageType = item.storageType,
+            apkUrl = item.sourceUrl,
+            fileName = item.fileName,
+            expectedSizeBytes = item.totalBytes
+        )
+    }
+
+    fun cancelDownload(downloadId: String) {
+        activeJobs.remove(downloadId)?.cancel()
+        val existing = _activeDownloads.value[downloadId] ?: return
+        _activeDownloads.update { it - downloadId }
+        viewModelScope.launch {
+            localPrefs.upsertDownloadHistoryItem(
+                existing.copy(
+                    status = DownloadStatus.CANCELLED,
+                    errorMessage = "تم إلغاء التنزيل",
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+            )
+        }
+        _snackbarMessage.value = "تم إلغاء تنزيل ${existing.appName}"
+    }
+
+    fun deleteDownloadItem(item: InAppDownloadItem) {
+        activeJobs.remove(item.id)?.cancel()
+        _activeDownloads.update { it - item.id }
+        MediaAndApkProcessor.deleteDownloadedFile(item.localFilePath)
+        viewModelScope.launch {
+            localPrefs.removeDownloadHistoryItem(item.id)
+        }
+        _snackbarMessage.value = "تم حذف ${item.fileName} من التنزيلات"
+    }
+
+    fun clearDownloadHistory() {
+        val currentHistory = userPreferences.value.downloadHistory
+        currentHistory.forEach { MediaAndApkProcessor.deleteDownloadedFile(it.localFilePath) }
+        viewModelScope.launch {
+            localPrefs.clearCompletedHistory()
+        }
+        _snackbarMessage.value = "تم مسح سجل التنزيلات"
+    }
+
+    private fun startInAppDownload(
+        context: Context,
+        appId: String,
+        appName: String,
+        appIconUrl: String,
+        versionId: String,
+        versionName: String,
+        versionCode: Long,
+        storageType: String,
+        apkUrl: String,
+        fileName: String,
+        expectedSizeBytes: Long
+    ) {
+        val appContext = context.applicationContext
+        val downloadId = "${appId}_${versionId}"
+
+        if (activeJobs[downloadId]?.isActive == true) {
+            _snackbarMessage.value = "جاري تنزيل $appName حالياً داخل التطبيق..."
+            return
+        }
+
+        val initialItem = InAppDownloadItem(
+            id = downloadId,
+            appId = appId,
+            appName = appName,
+            appIconUrl = appIconUrl,
+            versionId = versionId,
+            versionName = versionName,
+            versionCode = versionCode,
+            fileName = MediaAndApkProcessor.sanitizeApkFileName(fileName),
+            totalBytes = expectedSizeBytes.coerceAtLeast(0L),
+            progress = 0.02f,
+            status = DownloadStatus.DOWNLOADING,
+            storageType = storageType,
+            sourceUrl = apkUrl,
+            updatedAtMillis = System.currentTimeMillis()
+        )
+
+        _activeDownloads.update { it + (downloadId to initialItem) }
+        _snackbarMessage.value = "بدأ تنزيل $appName داخل التطبيق — تابع التقدم من زر التنزيلات بالأعلى"
+
+        val job = viewModelScope.launch {
+            try {
+                val outcome = if (storageType == "chunks") {
+                    MediaAndApkProcessor.saveChunkedApkInApp(
+                        context = appContext,
+                        fileName = initialItem.fileName
+                    ) { outStream ->
+                        repository.streamChunkedApkToOutput(
+                            appId = appId,
+                            versionId = versionId,
+                            outputStream = outStream,
+                            onProgress = { frac ->
+                                val estBytes = if (expectedSizeBytes > 0L) (expectedSizeBytes * frac).toLong() else 0L
+                                _activeDownloads.update { map ->
+                                    val cur = map[downloadId] ?: return@update map
+                                    map + (downloadId to cur.copy(
+                                        progress = frac.coerceIn(0.02f, 0.99f),
+                                        downloadedBytes = estBytes,
+                                        updatedAtMillis = System.currentTimeMillis()
+                                    ))
+                                }
+                            }
+                        )
+                    }
+                } else {
+                    MediaAndApkProcessor.downloadApkInApp(
+                        context = appContext,
+                        rawUrl = apkUrl,
+                        suggestedFileName = initialItem.fileName,
+                        knownSizeBytes = expectedSizeBytes,
+                        onProgress = { downloadedBytes, totalBytes, frac ->
+                            _activeDownloads.update { map ->
+                                val cur = map[downloadId] ?: return@update map
+                                map + (downloadId to cur.copy(
+                                    downloadedBytes = downloadedBytes,
+                                    totalBytes = if (totalBytes > 0L) totalBytes else cur.totalBytes,
+                                    progress = frac,
+                                    updatedAtMillis = System.currentTimeMillis()
+                                ))
+                            }
+                        }
+                    )
+                }
+
+                activeJobs.remove(downloadId)
+                _activeDownloads.update { it - downloadId }
+
+                when (outcome) {
+                    is MediaAndApkProcessor.InAppDownloadOutcome.Success -> {
+                        val doneItem = initialItem.copy(
+                            fileName = outcome.fileName,
+                            localFilePath = outcome.localFilePath,
+                            savedToPublicDownloads = outcome.savedToPublicDownloads,
+                            downloadedBytes = outcome.sizeBytes,
+                            totalBytes = outcome.sizeBytes,
+                            progress = 1f,
+                            status = DownloadStatus.COMPLETED,
+                            errorMessage = null,
+                            updatedAtMillis = System.currentTimeMillis()
+                        )
+                        localPrefs.upsertDownloadHistoryItem(doneItem)
+                        localPrefs.recordDownload(appId, versionName, versionCode)
+
+                        // Strictly 1 counted download per unique device per app (local + server-side transaction)
+                        if (appId !in userPreferences.value.countedDownloadAppIds) {
+                            val deviceHash = localPrefs.getStableDeviceDownloadHash()
+                            val countResult = repository.recordUniqueDeviceDownload(
+                                appId = appId,
+                                versionId = versionId,
+                                deviceHash = deviceHash
+                            )
+                            if (countResult.isSuccess) {
+                                localPrefs.markAppDownloadCounted(appId)
+                            }
+                        }
+
+                        _snackbarMessage.value = "اكتمل تنزيل $appName ✓ افتحه من قائمة التنزيلات"
+                    }
+
+                    is MediaAndApkProcessor.InAppDownloadOutcome.Failure -> {
+                        val failedItem = initialItem.copy(
+                            status = DownloadStatus.FAILED,
+                            errorMessage = outcome.message,
+                            updatedAtMillis = System.currentTimeMillis()
+                        )
+                        localPrefs.upsertDownloadHistoryItem(failedItem)
+                        _snackbarMessage.value = outcome.message
+                    }
+                }
+            } catch (ce: CancellationException) {
+                activeJobs.remove(downloadId)
+                _activeDownloads.update { it - downloadId }
+                throw ce
+            } catch (e: Exception) {
+                activeJobs.remove(downloadId)
+                _activeDownloads.update { it - downloadId }
+                val failedItem = initialItem.copy(
+                    status = DownloadStatus.FAILED,
+                    errorMessage = e.localizedMessage ?: "تعذر إكمال التنزيل",
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+                localPrefs.upsertDownloadHistoryItem(failedItem)
+                _snackbarMessage.value = failedItem.errorMessage
+            }
+        }
+        activeJobs[downloadId] = job
+    }
+}

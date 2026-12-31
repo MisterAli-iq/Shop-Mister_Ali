@@ -1,0 +1,582 @@
+package com.example
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Publish
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.config.StoreConfig
+import com.example.data.AppUpdateManager
+import com.example.data.DeveloperAuthManager
+import com.example.data.FavoriteUpdateNotifier
+import com.example.data.LocalStorePreferences
+import com.example.data.StoreApp
+import com.example.data.StoreRepository
+import com.example.data.UiState
+import com.example.data.configureAppCheck
+import com.example.ui.screens.AppDetailScreen
+import com.example.ui.screens.DeveloperAppEditorScreen
+import com.example.ui.screens.DeveloperDashboardScreen
+import com.example.ui.screens.DownloadsScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.StorefrontScreen
+import com.example.ui.theme.MrAliStoreTheme
+import com.example.viewmodel.StoreViewModel
+import com.google.firebase.firestore.FirebaseFirestore
+
+sealed interface StoreRoute {
+    data object Storefront : StoreRoute
+    data class AppDetail(val appId: String) : StoreRoute
+    data object Downloads : StoreRoute
+    data object Settings : StoreRoute
+    data object DeveloperDashboard : StoreRoute
+    data class DeveloperEditor(val editingAppId: String? = null) : StoreRoute
+}
+
+class MainActivity : ComponentActivity() {
+
+    private var deepLinkAppIdState = mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // Configure App Check with launch intent BEFORE any UI, ViewModels, or Firebase calls
+        configureAppCheck(this, intent)
+
+        enableEdgeToEdge()
+        extractDeepLinkAppId(intent)?.let { deepLinkAppIdState.value = it }
+
+        setContent {
+            MrAliStoreTheme(darkTheme = false) {
+                MrAliStoreAppHost(
+                    pendingDeepLinkAppId = deepLinkAppIdState.value,
+                    onConsumeDeepLink = { deepLinkAppIdState.value = null }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractDeepLinkAppId(intent)?.let { deepLinkAppIdState.value = it }
+    }
+
+    private fun extractDeepLinkAppId(intent: Intent?): String? {
+        val data = intent?.data ?: return null
+        return when (data.scheme?.lowercase()) {
+            StoreConfig.STORE_DEEP_LINK_SCHEME -> {
+                if (data.host.equals("app", ignoreCase = true)) {
+                    data.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() }
+                } else null
+            }
+            "https", "http" -> {
+                val segments = data.pathSegments
+                if (segments.size >= 2 && segments[0].equals("app", ignoreCase = true)) {
+                    segments[1].takeIf { it.isNotBlank() }
+                } else null
+            }
+            else -> null
+        }
+    }
+}
+
+@Composable
+private fun MrAliStoreAppHost(
+    pendingDeepLinkAppId: String?,
+    onConsumeDeepLink: () -> Unit
+) {
+    val storeViewModel: StoreViewModel = viewModel(
+        key = "public_storefront",
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[APPLICATION_KEY]) {
+                    "APPLICATION_KEY missing from CreationExtras"
+                }
+                val databaseId = app.getString(R.string.firestore_database_id)
+                val db = FirebaseFirestore.getInstance(databaseId)
+                StoreViewModel(
+                    repository = StoreRepository(db),
+                    localPrefs = LocalStorePreferences(app),
+                    databaseId = databaseId
+                )
+            }
+        }
+    )
+
+    StoreShell(
+        viewModel = storeViewModel,
+        pendingDeepLinkAppId = pendingDeepLinkAppId,
+        onConsumeDeepLink = onConsumeDeepLink
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun StoreShell(
+    viewModel: StoreViewModel,
+    pendingDeepLinkAppId: String?,
+    onConsumeDeepLink: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val allAppsState by viewModel.appsState.collectAsStateWithLifecycle()
+    val filteredPublicApps by viewModel.filteredPublicApps.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val userPrefs by viewModel.userPreferences.collectAsStateWithLifecycle()
+    val favoritesOnly by viewModel.favoritesOnly.collectAsStateWithLifecycle()
+    val appsWithUpdates by viewModel.appsWithAvailableUpdates.collectAsStateWithLifecycle()
+    val storeSelfUpdateApp by viewModel.storeSelfUpdateApp.collectAsStateWithLifecycle()
+    val selectedApp by viewModel.selectedApp.collectAsStateWithLifecycle()
+    val selectedAppVersions by viewModel.selectedAppVersions.collectAsStateWithLifecycle()
+    val selectedAppScreenshots by viewModel.selectedAppScreenshots.collectAsStateWithLifecycle()
+    val allDownloads by viewModel.allDownloads.collectAsStateWithLifecycle()
+    val activeProgressByVersionId by viewModel.activeProgressByVersionId.collectAsStateWithLifecycle()
+    val activeDownloadCount by viewModel.activeDownloadCount.collectAsStateWithLifecycle()
+    val liveUpdateCheckState by viewModel.liveUpdateCheckState.collectAsStateWithLifecycle()
+    val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val isPrimaryOwner by viewModel.isPrimaryOwner.collectAsStateWithLifecycle()
+    val canPublish by viewModel.canPublish.collectAsStateWithLifecycle()
+    val moderatorsState by viewModel.moderatorsState.collectAsStateWithLifecycle()
+    val developerAppsState by viewModel.developerAppsState.collectAsStateWithLifecycle()
+    val editingAppScreenshots by viewModel.editingAppScreenshots.collectAsStateWithLifecycle()
+    val developerUploadProgress by viewModel.developerUploadProgress.collectAsStateWithLifecycle()
+    val isDeveloperBusy by viewModel.isDeveloperBusy.collectAsStateWithLifecycle()
+
+    var currentRoute by remember { mutableStateOf<StoreRoute>(StoreRoute.Storefront) }
+    var pendingFavoriteApp by remember { mutableStateOf<StoreApp?>(null) }
+
+    // Runtime notification permission request on Android 13+ when favoriting an app
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingFavoriteApp
+        pendingFavoriteApp = null
+        if (pending != null) {
+            viewModel.toggleFavorite(context, pending)
+        }
+        if (granted) {
+            viewModel.checkAndNotifyFavoriteUpdates(context)
+        }
+    }
+
+    val handleToggleFavorite: (StoreApp) -> Unit = { app ->
+        val isAdding = app.id !in userPrefs.favoriteAppIds
+        if (isAdding && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !FavoriteUpdateNotifier.hasNotificationPermission(context)
+        ) {
+            pendingFavoriteApp = app
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            viewModel.toggleFavorite(context, app)
+        }
+    }
+
+    // Silent Google Sign-In + quiet throttled GitHub Releases auto-check on startup
+    LaunchedEffect(Unit) {
+        DeveloperAuthManager.attemptSilentGoogleSignIn(
+            context = context,
+            credentialManager = credentialManager,
+            scope = scope
+        )
+        AppUpdateManager.checkSilentlyIfDue(context)
+    }
+
+    // Automatically check installed favorited apps for updates whenever catalog or favorites change
+    LaunchedEffect(allAppsState, userPrefs.favoriteAppIds, userPrefs.downloadedVersions) {
+        viewModel.checkAndNotifyFavoriteUpdates(context)
+    }
+
+    LaunchedEffect(pendingDeepLinkAppId) {
+        if (!pendingDeepLinkAppId.isNullOrBlank()) {
+            viewModel.selectApp(pendingDeepLinkAppId)
+            currentRoute = StoreRoute.AppDetail(pendingDeepLinkAppId)
+            onConsumeDeepLink()
+        }
+    }
+
+    LaunchedEffect(snackbarMessage) {
+        if (!snackbarMessage.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(snackbarMessage!!)
+            viewModel.consumeSnackbar()
+        }
+    }
+
+    val navigateToAppDetail: (String) -> Unit = { appId ->
+        viewModel.selectApp(appId)
+        currentRoute = StoreRoute.AppDetail(appId)
+    }
+
+    val downloadLatestOf: (StoreApp) -> Unit = { app ->
+        viewModel.downloadVersion(
+            context = context,
+            app = app,
+            versionId = app.latestVersionId,
+            versionName = app.latestVersionName,
+            versionCode = app.latestVersionCode,
+            storageType = app.latestApkStorageType,
+            apkUrl = app.latestApkUrl,
+            fileName = app.latestApkFileName,
+            expectedSizeBytes = app.latestApkSizeBytes
+        )
+    }
+
+    when (val route = currentRoute) {
+        is StoreRoute.DeveloperDashboard -> {
+            if (!canPublish) {
+                currentRoute = StoreRoute.Storefront
+            } else {
+                DeveloperDashboardScreen(
+                    appsState = developerAppsState,
+                    isPrimaryOwner = isPrimaryOwner,
+                    moderatorsState = moderatorsState,
+                    uploadProgress = developerUploadProgress,
+                    isBusy = isDeveloperBusy,
+                    snackbarHostState = snackbarHostState,
+                    onBack = { currentRoute = StoreRoute.Storefront },
+                    onAddModerator = { email -> viewModel.addModerator(email) },
+                    onRemoveModerator = { email -> viewModel.removeModerator(email) },
+                    onPublishNewApp = {
+                        viewModel.setEditingAppId(null)
+                        currentRoute = StoreRoute.DeveloperEditor(editingAppId = null)
+                    },
+                    onEditApp = { app ->
+                        viewModel.setEditingAppId(app.id)
+                        currentRoute = StoreRoute.DeveloperEditor(editingAppId = app.id)
+                    },
+                    onTogglePublished = { app -> viewModel.toggleAppPublished(app) },
+                    onDeleteApp = { app -> viewModel.deleteApp(app) },
+                    onPublishUpdate = { app, verName, verCode, notes, apkUri, directUrl, fileName, fileSize, iconDataUri ->
+                        viewModel.publishAppVersionUpdate(
+                            context = context,
+                            app = app,
+                            versionName = verName,
+                            versionCode = verCode,
+                            releaseNotes = notes,
+                            apkUri = apkUri,
+                            directApkUrl = directUrl,
+                            fileName = fileName,
+                            fileSizeBytes = fileSize,
+                            updatedIconDataUri = iconDataUri
+                        )
+                    }
+                )
+            }
+        }
+
+        is StoreRoute.DeveloperEditor -> {
+            if (!canPublish) {
+                currentRoute = StoreRoute.Storefront
+            } else {
+                val editingApp = route.editingAppId?.let { id ->
+                    (developerAppsState as? UiState.Success)?.data?.firstOrNull { it.id == id }
+                }
+                DeveloperAppEditorScreen(
+                    editingApp = editingApp,
+                    existingScreenshots = if (editingApp != null) editingAppScreenshots else emptyList(),
+                    uploadProgress = developerUploadProgress,
+                    isBusy = isDeveloperBusy,
+                    snackbarHostState = snackbarHostState,
+                    onBack = {
+                        viewModel.setEditingAppId(null)
+                        currentRoute = StoreRoute.DeveloperDashboard
+                    },
+                    onPublishNew = { name, desc, pkg, iconUri, verName, verCode, apkUri, directUrl, fileName, fileSize, shots ->
+                        viewModel.publishNewApp(
+                            context = context,
+                            name = name,
+                            description = desc,
+                            packageName = pkg,
+                            iconDataUri = iconUri,
+                            versionName = verName,
+                            versionCode = verCode,
+                            apkUri = apkUri,
+                            directApkUrl = directUrl,
+                            fileName = fileName,
+                            fileSizeBytes = fileSize,
+                            screenshotDataUris = shots,
+                            onSuccess = {
+                                viewModel.setEditingAppId(null)
+                                currentRoute = StoreRoute.DeveloperDashboard
+                            }
+                        )
+                    },
+                    onSaveEdit = { app, name, desc, iconUri, newShots, removedIds ->
+                        viewModel.saveAppEdits(
+                            app = app,
+                            name = name,
+                            description = desc,
+                            iconDataUri = iconUri,
+                            newScreenshotDataUris = newShots,
+                            screenshotIdsToRemove = removedIds,
+                            onSuccess = {
+                                viewModel.setEditingAppId(null)
+                                currentRoute = StoreRoute.DeveloperDashboard
+                            }
+                        )
+                    },
+                    onMessage = { viewModel.showMessage(it) }
+                )
+            }
+        }
+
+        is StoreRoute.Settings -> {
+            SettingsScreen(
+                currentUser = currentUser,
+                canPublish = canPublish,
+                downloadsCount = allDownloads.size,
+                activeDownloadCount = activeDownloadCount,
+                snackbarHostState = snackbarHostState,
+                onBack = { currentRoute = StoreRoute.Storefront },
+                onOpenDownloads = { currentRoute = StoreRoute.Downloads },
+                onAuthMessage = { viewModel.showMessage(it) }
+            )
+        }
+
+        is StoreRoute.Downloads -> {
+            DownloadsScreen(
+                downloads = allDownloads,
+                snackbarHostState = snackbarHostState,
+                onBack = { currentRoute = StoreRoute.Storefront },
+                onOpenApp = { appId -> navigateToAppDetail(appId) },
+                onCancelDownload = { downloadId -> viewModel.cancelDownload(downloadId) },
+                onRetryDownload = { item -> viewModel.retryDownload(context, item) },
+                onDeleteItem = { item -> viewModel.deleteDownloadItem(item) },
+                onClearHistory = { viewModel.clearDownloadHistory() },
+                onMessage = { viewModel.showMessage(it) }
+            )
+        }
+
+        is StoreRoute.AppDetail -> {
+            val detailApp = selectedApp?.takeIf { it.id == route.appId }
+                ?: (allAppsState as? UiState.Success)?.data?.firstOrNull { it.id == route.appId }
+            AppDetailScreen(
+                app = detailApp,
+                versions = selectedAppVersions,
+                screenshots = selectedAppScreenshots,
+                isFavorite = route.appId in userPrefs.favoriteAppIds,
+                localDownloadRecord = userPrefs.downloadedVersions[route.appId],
+                databaseId = viewModel.databaseIdValue,
+                activeDownloadProgressMap = activeProgressByVersionId,
+                activeDownloadCount = activeDownloadCount,
+                totalDownloadCount = allDownloads.size,
+                liveUpdateCheckState = liveUpdateCheckState,
+                snackbarHostState = snackbarHostState,
+                onBack = {
+                    viewModel.selectApp(null)
+                    currentRoute = StoreRoute.Storefront
+                },
+                onOpenDownloads = { currentRoute = StoreRoute.Downloads },
+                onToggleFavorite = handleToggleFavorite,
+                onDownloadLatest = downloadLatestOf,
+                onDownloadVersion = { app, ver ->
+                    viewModel.downloadVersion(
+                        context = context,
+                        app = app,
+                        versionId = ver.id,
+                        versionName = ver.versionName,
+                        versionCode = ver.versionCode,
+                        storageType = ver.storageType,
+                        apkUrl = ver.apkUrl,
+                        fileName = ver.fileName,
+                        expectedSizeBytes = ver.fileSizeBytes
+                    )
+                },
+                onTestUpdateCheckEndpoint = { app -> viewModel.testLiveUpdateEndpoint(app) },
+                onMessage = { viewModel.showMessage(it) }
+            )
+        }
+
+        StoreRoute.Storefront -> {
+            Scaffold(
+                contentWindowInsets = WindowInsets.safeDrawing,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                topBar = {
+                    TopAppBar(
+                        title = {
+                            Text(
+                                text = StoreConfig.STORE_NAME_AR,
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        actions = {
+                            // Publish button next to Downloads — visible ONLY to primary owner or owner-approved moderators
+                            if (canPublish) {
+                                FilledTonalButton(
+                                    onClick = { currentRoute = StoreRoute.DeveloperDashboard },
+                                    shape = RoundedCornerShape(50),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.primary,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    ),
+                                    modifier = Modifier.testTag("topbar_publish_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Publish,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = "نشر",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Spacer(Modifier.width(6.dp))
+                            }
+
+                            FilledTonalButton(
+                                onClick = { currentRoute = StoreRoute.Downloads },
+                                shape = RoundedCornerShape(50),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = if (activeDownloadCount > 0) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.secondaryContainer
+                                    },
+                                    contentColor = if (activeDownloadCount > 0) {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    }
+                                ),
+                                modifier = Modifier.testTag("topbar_downloads_button")
+                            ) {
+                                if (activeDownloadCount > 0) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Filled.Download,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "التنزيلات",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                val badgeNumber = if (activeDownloadCount > 0) activeDownloadCount else allDownloads.size
+                                if (badgeNumber > 0) {
+                                    Spacer(Modifier.width(4.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = if (activeDownloadCount > 0) {
+                                            MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.22f)
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        }
+                                    ) {
+                                        Text(
+                                            text = if (badgeNumber > 99) "99+" else badgeNumber.toString(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            IconButton(
+                                onClick = { currentRoute = StoreRoute.Settings },
+                                modifier = Modifier.testTag("topbar_settings_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Settings,
+                                    contentDescription = "الإعدادات",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.background
+                        )
+                    )
+                }
+            ) { innerPadding ->
+                StorefrontScreen(
+                    appsState = filteredPublicApps,
+                    searchQuery = searchQuery,
+                    selectedSort = userPrefs.selectedSort,
+                    favoriteAppIds = userPrefs.favoriteAppIds,
+                    favoritesOnly = favoritesOnly,
+                    downloadedVersions = userPrefs.downloadedVersions,
+                    appsWithUpdates = appsWithUpdates,
+                    storeSelfUpdateApp = storeSelfUpdateApp,
+                    activeDownloadProgressMap = activeProgressByVersionId,
+                    onSearchChange = { viewModel.setSearchQuery(it) },
+                    onSortSelect = { viewModel.selectSort(it) },
+                    onToggleFavoritesOnly = { viewModel.toggleFavoritesOnly() },
+                    onToggleFavorite = handleToggleFavorite,
+                    onAppClick = { app -> navigateToAppDetail(app.id) },
+                    onDownloadClick = downloadLatestOf,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                )
+            }
+        }
+    }
+}

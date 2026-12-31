@@ -1,0 +1,225 @@
+name: Build & Release APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    env:
+      APP_SLUG: MrAliStore
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Read app version and applicationId from Gradle
+        id: app_meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          GRADLE_FILE="app/build.gradle.kts"
+          VERSION_NAME=$(grep -E '^\s*versionName\s*=\s*"' "$GRADLE_FILE" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -E '^\s*versionCode\s*=\s*[0-9]+' "$GRADLE_FILE" | head -n 1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          APP_ID=$(grep -E '^\s*applicationId\s*=\s*"' "$GRADLE_FILE" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+
+          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ] || [ -z "$APP_ID" ]; then
+            echo "::error::Failed to parse versionName, versionCode, or applicationId from $GRADLE_FILE."
+            exit 1
+          fi
+
+          TAG_NAME="v${VERSION_NAME}"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "application_id=${APP_ID}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Detected ${APP_ID} v${VERSION_NAME} (code ${VERSION_CODE}) -> tag ${TAG_NAME}"
+
+      - name: Check existing GitHub Release
+        id: release_check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_NAME="${{ steps.app_meta.outputs.tag_name }}"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+              echo "Release $TAG_NAME exists; rebuilding due to manual workflow_dispatch."
+            else
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              echo "Release $TAG_NAME already exists on push. Skipping build until versionName is bumped or workflow_dispatch is triggered."
+            fi
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG_NAME does not exist yet. Proceeding with build."
+          fi
+
+      - name: Set up JDK 21
+        if: steps.release_check.outputs.should_build == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        if: steps.release_check.outputs.should_build == 'true'
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Prepare signing keystore, Firebase config, env, and Android SDK
+        if: steps.release_check.outputs.should_build == 'true'
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          EXPECTED_APP_ID: ${{ steps.app_meta.outputs.application_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 1. Decode & verify debug.keystore (Secret first, fallback to repo debug.keystore.base64)
+          if [ -n "${DEBUG_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > debug.keystore
+          elif [ -f "debug.keystore.base64" ]; then
+            tr -d '[:space:]' < debug.keystore.base64 | base64 --decode > debug.keystore
+          else
+            echo "::error::DEBUG_KEYSTORE_BASE64 secret is missing and debug.keystore.base64 was not found in the repository."
+            exit 1
+          fi
+
+          if [ ! -s debug.keystore ]; then
+            echo "::error::Decoded debug.keystore is empty. Verify DEBUG_KEYSTORE_BASE64 secret has no corrupted text."
+            exit 1
+          fi
+
+          if ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+            echo "::error::debug.keystore validation failed with keytool (alias androiddebugkey). Re-copy DEBUG_KEYSTORE_BASE64 without browser translation."
+            exit 1
+          fi
+          echo "Verified debug.keystore successfully."
+
+          # 2. Write & validate app/google-services.json (project uses Firebase + Google Sign-In)
+          if [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+            printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+          fi
+
+          if [ ! -s app/google-services.json ]; then
+            echo "::error::GOOGLE_SERVICES_JSON secret is missing and app/google-services.json was not found."
+            exit 1
+          fi
+
+          python3 - "$EXPECTED_APP_ID" <<'PY'
+          import json, sys
+
+          expected_pkg = sys.argv[1]
+          try:
+              with open("app/google-services.json", "r", encoding="utf-8") as f:
+                  data = json.load(f)
+          except Exception as e:
+              print(f"::error::app/google-services.json is not valid JSON: {e}")
+              sys.exit(1)
+
+          clients = data.get("client", [])
+          matched = None
+          for c in clients:
+              pkg = c.get("client_info", {}).get("android_client_info", {}).get("package_name")
+              if pkg == expected_pkg:
+                  matched = c
+                  break
+
+          if not matched:
+              print(f"::error::app/google-services.json does not contain a client matching package_name '{expected_pkg}'.")
+              sys.exit(1)
+
+          oauth_clients = matched.get("oauth_client", [])
+          has_web_client = any(oc.get("client_type") == 3 for oc in oauth_clients)
+          if not has_web_client:
+              print("::error::app/google-services.json is missing an OAuth client with client_type == 3 (required for Google Sign-In).")
+              sys.exit(1)
+
+          print(f"Verified app/google-services.json for {expected_pkg} with OAuth web client (client_type=3).")
+          PY
+
+          # 3. Create .env from .env.example (or empty) if missing
+          if [ ! -f ".env" ]; then
+            if [ -f ".env.example" ]; then
+              cp .env.example .env
+            else
+              touch .env
+            fi
+          fi
+
+          # 4. Accept Android SDK licenses automatically
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -n "$SDK_ROOT" ] && [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
+          # 5. Ensure gradlew is executable
+          chmod +x ./gradlew
+
+      - name: Process Google Services and verify default_web_client_id
+        if: steps.release_check.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:processDebugGoogleServices --no-daemon --no-build-cache --no-configuration-cache --rerun-tasks
+
+          VALUES_XML="app/build/generated/res/processDebugGoogleServices/values/values.xml"
+          if [ ! -f "$VALUES_XML" ] || ! grep -q 'name="default_web_client_id"' "$VALUES_XML"; then
+            echo "::error::default_web_client_id was not generated in $VALUES_XML. Check GOOGLE_SERVICES_JSON."
+            exit 1
+          fi
+          echo "Verified default_web_client_id in $VALUES_XML."
+
+      - name: Assemble Debug APK
+        if: steps.release_check.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleDebug --no-daemon --no-build-cache --no-configuration-cache
+
+          TAG_NAME="${{ steps.app_meta.outputs.tag_name }}"
+          APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+          APK_OUT="${APP_SLUG}-${TAG_NAME}.apk"
+
+          if [ ! -f "$APK_SRC" ]; then
+            echo "::error::Expected APK not found at $APK_SRC"
+            exit 1
+          fi
+
+          cp "$APK_SRC" "$APK_OUT"
+          ls -lh "$APK_OUT"
+
+      - name: Publish or Update GitHub Release
+        if: steps.release_check.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_NAME="${{ steps.app_meta.outputs.tag_name }}"
+          APK_OUT="${APP_SLUG}-${TAG_NAME}.apk"
+          TITLE="${APP_SLUG} ${TAG_NAME}"
+          NOTES_FILE="RELEASE_NOTES.md"
+
+          if [ ! -f "$NOTES_FILE" ]; then
+            printf 'إصدار جديد من %s (%s)\n' "$APP_SLUG" "$TAG_NAME" > "$NOTES_FILE"
+          fi
+
+          if [ "${{ steps.release_check.outputs.exists }}" = "true" ]; then
+            gh release upload "$TAG_NAME" "$APK_OUT" --clobber
+            gh release edit "$TAG_NAME" --title "$TITLE" --notes-file "$NOTES_FILE" --latest
+          else
+            gh release create "$TAG_NAME" "$APK_OUT" --title "$TITLE" --notes-file "$NOTES_FILE" --latest
+          fi

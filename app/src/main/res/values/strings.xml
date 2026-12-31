@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">متجر مستر علي</string>
+    <string name="store_tagline">متجر تطبيقات مستر علي الرسمي</string>
+    <string name="storefront_tab">المتجر</string>
+    <string name="copy_link">نسخ الرابط</string>
+    <string name="share_link">مشاركة</string>
+    <string name="open_in_browser">فتح في المتصفح</string>
+    <string name="download_now">تحميل</string>
+    <string name="update_now">تحديث الآن</string>
+    <string name="update_available_title">يوجد تحديث جديد</string>
+    <string name="footer_signature">✪Mister Ali</string>
+</resources>
