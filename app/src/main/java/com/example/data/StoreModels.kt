@@ -30,6 +30,7 @@ data class StoreApp(
     val downloadsCount: Long = 0L,
     val published: Boolean = true,
     val storeSelfApp: Boolean = false,
+    val githubRepoUrl: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
     @ServerTimestamp val lastVersionAt: Timestamp? = null

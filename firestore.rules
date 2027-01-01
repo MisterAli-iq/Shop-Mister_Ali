@@ -75,6 +75,7 @@ service cloud.firestore {
              data.downloadsCount is int && data.downloadsCount >= 0 &&
              data.published is bool &&
              data.storeSelfApp is bool &&
+             (!('githubRepoUrl' in data) || (data.githubRepoUrl is string && data.githubRepoUrl.size() <= 500)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time &&
              data.lastVersionAt is timestamp && data.lastVersionAt <= request.time;
@@ -156,7 +157,7 @@ service cloud.firestore {
                          'latestVersionName', 'latestVersionCode', 'latestApkUrl',
                          'latestApkStorageType', 'latestApkFileName', 'latestApkSizeBytes',
                          'latestReleaseNotes', 'versionsCount', 'downloadsCount',
-                         'published', 'storeSelfApp', 'createdAt', 'updatedAt', 'lastVersionAt'
+                         'published', 'storeSelfApp', 'githubRepoUrl', 'createdAt', 'updatedAt', 'lastVersionAt'
                        ]) &&
                        isValidApp(incoming());
 
@@ -172,7 +173,7 @@ service cloud.firestore {
                             'latestVersionName', 'latestVersionCode', 'latestApkUrl',
                             'latestApkStorageType', 'latestApkFileName', 'latestApkSizeBytes',
                             'latestReleaseNotes', 'versionsCount', 'published', 'storeSelfApp',
-                            'updatedAt', 'lastVersionAt'
+                            'githubRepoUrl', 'updatedAt', 'lastVersionAt'
                           ])) ||
                          // Action 2: Visitor or publisher increments download counter by strictly +1 on published apps
                          (existing().published == true &&

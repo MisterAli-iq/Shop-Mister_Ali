@@ -28,10 +28,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GroupAdd
-import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.Publish
 import androidx.compose.material.icons.filled.Search
@@ -77,6 +77,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.config.StoreConfig
 import com.example.data.ApkInspector
+import com.example.data.GitHubRepoAppInfo
+import com.example.data.GitHubRepoFetcher
 import com.example.data.InspectedApkInfo
 import com.example.data.StoreApp
 import com.example.data.StoreModerator
@@ -113,7 +115,8 @@ fun DeveloperDashboardScreen(
         directApkUrl: String,
         fileName: String,
         fileSizeBytes: Long,
-        updatedIconDataUri: String?
+        updatedIconDataUri: String?,
+        githubRepoUrl: String?
     ) -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -396,7 +399,7 @@ fun DeveloperDashboardScreen(
         PublishVersionUpdateDialog(
             app = toUpdate,
             onDismiss = { appPendingUpdate = null },
-            onSubmit = { versionName, versionCode, notes, apkUri, directUrl, fileName, fileSize, iconDataUri ->
+            onSubmit = { versionName, versionCode, notes, apkUri, directUrl, fileName, fileSize, iconDataUri, repoUrl ->
                 appPendingUpdate = null
                 onPublishUpdate(
                     toUpdate,
@@ -407,7 +410,8 @@ fun DeveloperDashboardScreen(
                     directUrl,
                     fileName,
                     fileSize,
-                    iconDataUri
+                    iconDataUri,
+                    repoUrl
                 )
             }
         )
@@ -757,7 +761,8 @@ private fun PublishVersionUpdateDialog(
         directApkUrl: String,
         fileName: String,
         fileSizeBytes: Long,
-        updatedIconDataUri: String?
+        updatedIconDataUri: String?,
+        githubRepoUrl: String?
     ) -> Unit
 ) {
     val context = LocalContext.current
@@ -765,8 +770,10 @@ private fun PublishVersionUpdateDialog(
 
     var inspectedApk by remember { mutableStateOf<InspectedApkInfo?>(null) }
     var isInspecting by remember { mutableStateOf(false) }
-    var useDirectLink by remember { mutableStateOf(false) }
-    var directUrl by remember { mutableStateOf("") }
+    var useGitHubRepo by remember { mutableStateOf(app.githubRepoUrl.isNotBlank()) }
+    var repoUrlInput by remember { mutableStateOf(app.githubRepoUrl) }
+    var fetchedRepoInfo by remember { mutableStateOf<GitHubRepoAppInfo?>(null) }
+    var isFetchingRepo by remember { mutableStateOf(false) }
     var versionName by remember { mutableStateOf("${app.latestVersionName}.1") }
     var versionCode by remember { mutableStateOf(app.latestVersionCode + 1L) }
     var releaseNotes by remember { mutableStateOf("") }
@@ -795,6 +802,35 @@ private fun PublishVersionUpdateDialog(
         }
     }
 
+    fun fetchRepoLatest() {
+        if (isFetchingRepo) return
+        if (repoUrlInput.isBlank()) {
+            errorText = "يرجى إدخال رابط مستودع GitHub أولاً."
+            return
+        }
+        isFetchingRepo = true
+        errorText = null
+        scope.launch {
+            val res = GitHubRepoFetcher.fetchRepositoryAppInfo(repoUrlInput)
+            isFetchingRepo = false
+            res.fold(
+                onSuccess = { info ->
+                    fetchedRepoInfo = info
+                    repoUrlInput = info.repoRef.canonicalUrl
+                    versionName = info.versionName
+                    versionCode = maxOf(info.versionCode, app.latestVersionCode + 1L)
+                    if (info.releaseNotes.isNotBlank()) {
+                        releaseNotes = info.releaseNotes
+                    }
+                },
+                onFailure = { err ->
+                    fetchedRepoInfo = null
+                    errorText = err.localizedMessage ?: "تعذر جلب آخر إصدار من المستودع."
+                }
+            )
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -807,10 +843,10 @@ private fun PublishVersionUpdateDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton(
-                        onClick = { useDirectLink = false },
+                        onClick = { useGitHubRepo = false },
                         colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = if (!useDirectLink) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = if (!useDirectLink) Color.White else MaterialTheme.colorScheme.onSurface
+                            containerColor = if (!useGitHubRepo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = if (!useGitHubRepo) Color.White else MaterialTheme.colorScheme.onSurface
                         ),
                         modifier = Modifier.weight(1f)
                     ) {
@@ -819,20 +855,20 @@ private fun PublishVersionUpdateDialog(
                         Text("ملف APK", maxLines = 1)
                     }
                     FilledTonalButton(
-                        onClick = { useDirectLink = true },
+                        onClick = { useGitHubRepo = true },
                         colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = if (useDirectLink) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = if (useDirectLink) Color.White else MaterialTheme.colorScheme.onSurface
+                            containerColor = if (useGitHubRepo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = if (useGitHubRepo) Color.White else MaterialTheme.colorScheme.onSurface
                         ),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("رابط مباشر", maxLines = 1)
+                        Text("إضافة مستودع", maxLines = 1)
                     }
                 }
 
-                if (!useDirectLink) {
+                if (!useGitHubRepo) {
                     OutlinedButton(
                         onClick = {
                             apkPicker.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
@@ -860,12 +896,41 @@ private fun PublishVersionUpdateDialog(
                     }
                 } else {
                     OutlinedTextField(
-                        value = directUrl,
-                        onValueChange = { directUrl = it },
-                        label = { Text("رابط APK المباشر") },
+                        value = repoUrlInput,
+                        onValueChange = {
+                            repoUrlInput = it
+                            errorText = null
+                        },
+                        label = { Text("رابط مستودع GitHub") },
+                        placeholder = { Text("https://github.com/user/repo") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    FilledTonalButton(
+                        onClick = { fetchRepoLatest() },
+                        enabled = !isFetchingRepo && repoUrlInput.isNotBlank(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("update_fetch_repo_button")
+                    ) {
+                        if (isFetchingRepo) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("جاري جلب أحدث إصدار...")
+                        } else {
+                            Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("جلب أحدث إصدار تلقائياً")
+                        }
+                    }
+                    fetchedRepoInfo?.let { info ->
+                        Text(
+                            text = "تم العثور على v${info.versionName} • ${info.apkFileName} (${StoreConfig.formatFileSize(info.apkSizeBytes)}) ✓",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SuccessEmerald,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
 
                 OutlinedTextField(
@@ -898,26 +963,28 @@ private fun PublishVersionUpdateDialog(
             Button(
                 onClick = {
                     val apk = inspectedApk
-                    if (!useDirectLink && apk == null) {
+                    val repoInfo = fetchedRepoInfo
+                    if (!useGitHubRepo && apk == null) {
                         errorText = "يرجى اختيار ملف APK الجديد أولاً."
                         return@Button
                     }
-                    if (useDirectLink && directUrl.isBlank()) {
-                        errorText = "يرجى إدخال رابط التحميل المباشر."
+                    if (useGitHubRepo && repoInfo == null) {
+                        errorText = "يرجى الضغط على «جلب أحدث إصدار تلقائياً» من المستودع أولاً."
                         return@Button
                     }
                     onSubmit(
                         versionName,
                         versionCode,
                         releaseNotes,
-                        if (useDirectLink) null else apk?.uri,
-                        if (useDirectLink) directUrl else "",
-                        apk?.fileName ?: "${app.name}_v$versionName.apk",
-                        apk?.fileSizeBytes ?: 0L,
-                        apk?.iconDataUri?.takeIf { it.isNotBlank() }
+                        if (useGitHubRepo) null else apk?.uri,
+                        if (useGitHubRepo) repoInfo!!.apkDownloadUrl else "",
+                        if (useGitHubRepo) repoInfo!!.apkFileName else (apk?.fileName ?: "${app.name}_v$versionName.apk"),
+                        if (useGitHubRepo) repoInfo!!.apkSizeBytes else (apk?.fileSizeBytes ?: 0L),
+                        if (useGitHubRepo) repoInfo?.iconUrl?.takeIf { it.isNotBlank() } else apk?.iconDataUri?.takeIf { it.isNotBlank() },
+                        if (useGitHubRepo) repoInfo?.repoRef?.canonicalUrl else null
                     )
                 },
-                enabled = !isInspecting,
+                enabled = !isInspecting && !isFetchingRepo,
                 modifier = Modifier.testTag("submit_version_update_button")
             ) {
                 Text("نشر التحديث")

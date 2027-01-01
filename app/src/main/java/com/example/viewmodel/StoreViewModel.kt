@@ -7,11 +7,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.config.StoreConfig
+import android.os.Build
 import com.example.data.AppScreenshot
+import com.example.data.AppUpdateManager
+import com.example.data.AppUpdateReleaseInfo
 import com.example.data.AppVersion
 import com.example.data.DeveloperAuthManager
 import com.example.data.DownloadStatus
 import com.example.data.FavoriteUpdateNotifier
+import com.example.data.GitHubRepoFetcher
 import com.example.data.InAppDownloadItem
 import com.example.data.LiveUpdateCheckResult
 import com.example.data.LocalDownloadRecord
@@ -68,7 +72,31 @@ class StoreViewModel(
             initialValue = UserStorePreferences()
         )
 
-    val appsState: StateFlow<UiState<List<StoreApp>>> = repository.observePublishedApps()
+    // Live GitHub Releases overlay for apps linked to a GitHub repository
+    private val _liveGitHubReleases = MutableStateFlow<Map<String, AppUpdateReleaseInfo>>(emptyMap())
+    private val lastRepoSyncMillis = mutableMapOf<String, Long>()
+    private val autoPersistedRepoVersions = mutableSetOf<String>()
+
+    private fun applyLiveReleaseIfNewer(app: StoreApp, live: AppUpdateReleaseInfo?): StoreApp {
+        if (live == null || live.apkDownloadUrl.isBlank()) return app
+        if (!AppUpdateManager.isRemoteVersionNewer(app.latestVersionName, live.versionName)) return app
+        val derivedCode = maxOf(
+            app.latestVersionCode + 1L,
+            GitHubRepoFetcher.deriveMonotonicVersionCode(live.versionName)
+        )
+        return app.copy(
+            latestVersionId = "gh_${live.tagName.replace(Regex("[^a-zA-Z0-9_-]"), "_")}",
+            latestVersionName = live.versionName,
+            latestVersionCode = derivedCode,
+            latestApkUrl = live.apkDownloadUrl,
+            latestApkStorageType = "url",
+            latestApkFileName = live.apkFileName.ifBlank { "${app.name}-v${live.versionName}.apk" },
+            latestApkSizeBytes = if (live.apkSizeBytes > 0L) live.apkSizeBytes else app.latestApkSizeBytes,
+            latestReleaseNotes = live.changelog.ifBlank { app.latestReleaseNotes }
+        )
+    }
+
+    private val rawPublishedAppsState: StateFlow<UiState<List<StoreApp>>> = repository.observePublishedApps()
         .map<List<StoreApp>, UiState<List<StoreApp>>> { UiState.Success(it) }
         .catch { error ->
             val firestoreError = generateSequence(error) { it.cause }
@@ -84,6 +112,23 @@ class StoreViewModel(
             started = SharingStarted.WhileSubscribed(5000L),
             initialValue = UiState.Loading
         )
+
+    val appsState: StateFlow<UiState<List<StoreApp>>> = combine(
+        rawPublishedAppsState,
+        _liveGitHubReleases
+    ) { state, liveMap ->
+        when (state) {
+            is UiState.Success -> {
+                if (liveMap.isEmpty()) state
+                else UiState.Success(state.data.map { app -> applyLiveReleaseIfNewer(app, liveMap[app.id]) })
+            }
+            else -> state
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = UiState.Loading
+    )
 
     // Live Google Sign-In state from FirebaseAuth
     val currentUser: StateFlow<FirebaseUser?> = callbackFlow {
@@ -291,27 +336,62 @@ class StoreViewModel(
 
     private val _selectedAppId = MutableStateFlow<String?>(null)
 
-    val selectedApp: StateFlow<StoreApp?> = _selectedAppId
-        .flatMapLatest { appId ->
+    val selectedApp: StateFlow<StoreApp?> = combine(
+        _selectedAppId.flatMapLatest { appId ->
             if (appId.isNullOrBlank()) flowOf(null)
             else repository.observeApp(appId).catch { emit(null) }
-        }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5000L),
-            initialValue = null
-        )
+        },
+        _liveGitHubReleases
+    ) { app, liveMap ->
+        app?.let { applyLiveReleaseIfNewer(it, liveMap[it.id]) }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = null
+    )
 
-    val selectedAppVersions: StateFlow<List<AppVersion>> = _selectedAppId
-        .flatMapLatest { appId ->
+    val selectedAppVersions: StateFlow<List<AppVersion>> = combine(
+        _selectedAppId,
+        _selectedAppId.flatMapLatest { appId ->
             if (appId.isNullOrBlank()) flowOf(emptyList())
             else repository.observeVersions(appId).catch { emit(emptyList()) }
+        },
+        _liveGitHubReleases
+    ) { appId, versions, liveMap ->
+        val live = appId?.let { liveMap[it] }
+        if (live == null || live.apkDownloadUrl.isBlank()) {
+            versions
+        } else {
+            val highestStored = versions.firstOrNull()
+            val isNewer = highestStored == null ||
+                AppUpdateManager.isRemoteVersionNewer(highestStored.versionName, live.versionName)
+            if (!isNewer) {
+                versions
+            } else {
+                val syntheticLatest = AppVersion(
+                    id = "gh_${live.tagName.replace(Regex("[^a-zA-Z0-9_-]"), "_")}",
+                    appPublished = true,
+                    versionName = live.versionName,
+                    versionCode = maxOf(
+                        (highestStored?.versionCode ?: 0L) + 1L,
+                        GitHubRepoFetcher.deriveMonotonicVersionCode(live.versionName)
+                    ),
+                    releaseNotes = live.changelog.ifBlank { "إصدار تلقائي جديد من مستودع GitHub" },
+                    apkUrl = live.apkDownloadUrl,
+                    storageType = "url",
+                    fileName = live.apkFileName,
+                    fileSizeBytes = live.apkSizeBytes,
+                    chunksCount = 0L,
+                    downloadsCount = 0L
+                )
+                listOf(syntheticLatest) + versions
+            }
         }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5000L),
-            initialValue = emptyList()
-        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = emptyList()
+    )
 
     val selectedAppScreenshots: StateFlow<List<AppScreenshot>> = _selectedAppId
         .flatMapLatest { appId ->
@@ -495,6 +575,8 @@ class StoreViewModel(
         fileName: String,
         fileSizeBytes: Long,
         screenshotDataUris: List<String>,
+        githubRepoUrl: String = "",
+        releaseNotes: String = "",
         onSuccess: () -> Unit
     ) {
         if (_isDeveloperBusy.value) return
@@ -516,6 +598,8 @@ class StoreViewModel(
                 fileName = fileName,
                 fileSizeBytes = fileSizeBytes,
                 screenshotDataUris = screenshotDataUris,
+                githubRepoUrl = githubRepoUrl,
+                releaseNotes = releaseNotes,
                 onProgress = { stage, frac ->
                     _developerUploadProgress.value = stage to frac
                 }
@@ -541,6 +625,7 @@ class StoreViewModel(
         iconDataUri: String,
         newScreenshotDataUris: List<String>,
         screenshotIdsToRemove: List<String>,
+        githubRepoUrl: String? = null,
         onSuccess: () -> Unit
     ) {
         if (_isDeveloperBusy.value) return
@@ -554,6 +639,7 @@ class StoreViewModel(
                 iconDataUri = iconDataUri,
                 newScreenshotDataUris = newScreenshotDataUris,
                 screenshotIdsToRemove = screenshotIdsToRemove,
+                githubRepoUrl = githubRepoUrl,
                 onProgress = { stage, frac ->
                     _developerUploadProgress.value = stage to frac
                 }
@@ -582,7 +668,8 @@ class StoreViewModel(
         directApkUrl: String,
         fileName: String,
         fileSizeBytes: Long,
-        updatedIconDataUri: String?
+        updatedIconDataUri: String?,
+        githubRepoUrl: String? = null
     ) {
         if (_isDeveloperBusy.value) return
         val appContext = context.applicationContext
@@ -600,6 +687,7 @@ class StoreViewModel(
                 fileName = fileName,
                 fileSizeBytes = fileSizeBytes,
                 updatedIconDataUri = updatedIconDataUri,
+                githubRepoUrl = githubRepoUrl,
                 onProgress = { stage, frac ->
                     _developerUploadProgress.value = stage to frac
                 }
@@ -674,6 +762,98 @@ class StoreViewModel(
                 }
             )
         }
+    }
+
+    /**
+     * Automatically checks GitHub Releases for all store apps linked to a GitHub repository
+     * (either via githubRepoUrl or a GitHub latestApkUrl). Updates live in-store state immediately
+     * so users always download the newest APK inside the store, and persists to Firestore when
+     * an authorized publisher is signed in.
+     */
+    fun syncGitHubLinkedApps(context: Context) {
+        if ("robolectric".equals(Build.FINGERPRINT, ignoreCase = true)) return
+        val apps = (rawPublishedAppsState.value as? UiState.Success)?.data ?: return
+        val appContext = context.applicationContext
+        val now = System.currentTimeMillis()
+        val syncCooldownMs = 10 * 60 * 1000L
+
+        val candidates = apps.filter { app ->
+            val repoCandidate = app.githubRepoUrl.ifBlank {
+                if (app.latestApkStorageType == "url") app.latestApkUrl else ""
+            }
+            val parsed = GitHubRepoFetcher.parseGitHubRepo(repoCandidate)
+            if (parsed == null) return@filter false
+            val lastChecked = lastRepoSyncMillis[app.id] ?: 0L
+            now - lastChecked >= syncCooldownMs
+        }
+        if (candidates.isEmpty()) return
+
+        viewModelScope.launch {
+            var anyUpdated = false
+            for (app in candidates) {
+                lastRepoSyncMillis[app.id] = System.currentTimeMillis()
+                val repoSource = app.githubRepoUrl.ifBlank { app.latestApkUrl }
+                val release = GitHubRepoFetcher.fetchLatestReleaseForRepo(repoSource).getOrNull()
+                    ?: continue
+                if (release.apkDownloadUrl.isBlank()) continue
+                if (!AppUpdateManager.isRemoteVersionNewer(app.latestVersionName, release.versionName)) continue
+
+                _liveGitHubReleases.update { it + (app.id to release) }
+                anyUpdated = true
+
+                val persistKey = "${app.id}:${release.versionName}"
+                if (canPublish.value && persistKey !in autoPersistedRepoVersions) {
+                    autoPersistedRepoVersions.add(persistKey)
+                    val derivedCode = maxOf(
+                        app.latestVersionCode + 1L,
+                        GitHubRepoFetcher.deriveMonotonicVersionCode(release.versionName)
+                    )
+                    repository.publishAppVersionUpdate(
+                        context = appContext,
+                        app = app,
+                        versionName = release.versionName,
+                        versionCode = derivedCode,
+                        releaseNotes = release.changelog.ifBlank { "تحديث تلقائي من مستودع GitHub (v${release.versionName})" },
+                        apkUri = null,
+                        directApkUrl = release.apkDownloadUrl,
+                        fileName = release.apkFileName.ifBlank { "${app.name}-v${release.versionName}.apk" },
+                        fileSizeBytes = release.apkSizeBytes,
+                        updatedIconDataUri = null,
+                        githubRepoUrl = GitHubRepoFetcher.parseGitHubRepo(repoSource)?.canonicalUrl,
+                        onProgress = { _, _ -> }
+                    )
+                }
+            }
+            if (anyUpdated) {
+                checkAndNotifyFavoriteUpdates(appContext)
+            }
+        }
+    }
+
+    /**
+     * Downloads the store's own GitHub Release APK directly INSIDE the store's in-app download manager
+     * rather than redirecting to an external browser.
+     */
+    fun downloadSelfUpdateInApp(context: Context, release: AppUpdateReleaseInfo) {
+        if (release.apkDownloadUrl.isBlank()) {
+            _snackbarMessage.value = "لا يوجد ملف APK مباشر في هذا الإصدار."
+            return
+        }
+        val cleanVersion = release.versionName.ifBlank { "latest" }
+        val safeVersionId = "self_${release.tagName.replace(Regex("[^a-zA-Z0-9_-]"), "_")}"
+        startInAppDownload(
+            context = context,
+            appId = "store_self_update",
+            appName = StoreConfig.STORE_NAME_AR,
+            appIconUrl = "",
+            versionId = safeVersionId,
+            versionName = cleanVersion,
+            versionCode = GitHubRepoFetcher.deriveMonotonicVersionCode(cleanVersion),
+            storageType = "url",
+            apkUrl = release.apkDownloadUrl,
+            fileName = release.apkFileName.ifBlank { "MrAliStore-v$cleanVersion.apk" },
+            expectedSizeBytes = release.apkSizeBytes
+        )
     }
 
     fun downloadVersion(
@@ -858,11 +1038,12 @@ class StoreViewModel(
                         localPrefs.recordDownload(appId, versionName, versionCode)
 
                         // Strictly 1 counted download per unique device per app (local + server-side transaction)
-                        if (appId !in userPreferences.value.countedDownloadAppIds) {
+                        if (appId != "store_self_update" && appId !in userPreferences.value.countedDownloadAppIds) {
                             val deviceHash = localPrefs.getStableDeviceDownloadHash()
+                            val safeVersionIdForCount = if (versionId.startsWith("gh_")) "latest" else versionId
                             val countResult = repository.recordUniqueDeviceDownload(
                                 appId = appId,
-                                versionId = versionId,
+                                versionId = safeVersionIdForCount,
                                 deviceHash = deviceHash
                             )
                             if (countResult.isSuccess) {

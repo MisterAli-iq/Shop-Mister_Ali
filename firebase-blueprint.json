@@ -86,6 +86,10 @@
           "type": "boolean",
           "description": "True if this entry represents the Mr. Ali Store app itself"
         },
+        "githubRepoUrl": {
+          "type": "string",
+          "description": "Optional linked public GitHub repository URL for automatic release & update syncing"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

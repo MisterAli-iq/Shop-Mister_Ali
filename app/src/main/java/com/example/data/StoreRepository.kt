@@ -355,6 +355,8 @@ class StoreRepository(
         fileName: String,
         fileSizeBytes: Long,
         screenshotDataUris: List<String>,
+        githubRepoUrl: String = "",
+        releaseNotes: String = "",
         onProgress: (stage: String, fraction: Float) -> Unit
     ): Result<String> {
         var docPath = "apps"
@@ -370,8 +372,11 @@ class StoreRepository(
             val isChunked = apkUri != null
             val normalizedUrl = if (isChunked) "" else MediaAndApkProcessor.normalizeDownloadUrl(directApkUrl).take(2000)
             if (!isChunked && normalizedUrl.isBlank()) {
-                return Result.failure(IllegalArgumentException("يرجى اختيار ملف APK أو إدخال رابط مباشر."))
+                return Result.failure(IllegalArgumentException("يرجى اختيار ملف APK أو إضافة مستودع GitHub صالح."))
             }
+
+            val cleanRepoUrl = githubRepoUrl.trim().take(500)
+            val cleanNotes = releaseNotes.trim().ifBlank { "الإصدار الأول" }.take(3000)
 
             val safeFileName = MediaAndApkProcessor.sanitizeApkFileName(
                 fileName.ifBlank { "${cleanName}_v$cleanVersionName.apk" }
@@ -402,11 +407,12 @@ class StoreRepository(
                     "latestApkStorageType" to if (isChunked) "chunks" else "url",
                     "latestApkFileName" to safeFileName,
                     "latestApkSizeBytes" to fileSizeBytes.coerceAtLeast(0L),
-                    "latestReleaseNotes" to "الإصدار الأول",
+                    "latestReleaseNotes" to cleanNotes,
                     "versionsCount" to 1L,
                     "downloadsCount" to 0L,
                     "published" to true,
                     "storeSelfApp" to false,
+                    "githubRepoUrl" to cleanRepoUrl,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp(),
                     "lastVersionAt" to FieldValue.serverTimestamp()
@@ -419,7 +425,7 @@ class StoreRepository(
                     "appPublished" to true,
                     "versionName" to cleanVersionName,
                     "versionCode" to safeVersionCode,
-                    "releaseNotes" to "الإصدار الأول",
+                    "releaseNotes" to cleanNotes,
                     "apkUrl" to normalizedUrl,
                     "storageType" to if (isChunked) "chunks" else "url",
                     "fileName" to safeFileName,
@@ -495,6 +501,7 @@ class StoreRepository(
         iconDataUri: String,
         newScreenshotDataUris: List<String>,
         screenshotIdsToRemove: List<String>,
+        githubRepoUrl: String? = null,
         onProgress: (stage: String, fraction: Float) -> Unit
     ): Result<Unit> {
         val docPath = "apps/${app.id}"
@@ -507,15 +514,17 @@ class StoreRepository(
 
             onProgress("جاري حفظ التعديلات...", 0.25f)
             val appRef = db.collection("apps").document(app.id)
-            appRef.update(
-                mapOf(
-                    "name" to cleanName,
-                    "shortDescription" to shortDesc,
-                    "fullDescription" to cleanDesc,
-                    "iconUrl" to iconDataUri.take(195_000),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            val updateMap = mutableMapOf<String, Any>(
+                "name" to cleanName,
+                "shortDescription" to shortDesc,
+                "fullDescription" to cleanDesc,
+                "iconUrl" to iconDataUri.take(195_000),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (githubRepoUrl != null) {
+                updateMap["githubRepoUrl"] = githubRepoUrl.trim().take(500)
+            }
+            appRef.update(updateMap).await()
 
             val shotsCol = appRef.collection("screenshots")
             screenshotIdsToRemove.forEach { shotId ->
@@ -562,6 +571,7 @@ class StoreRepository(
         fileName: String,
         fileSizeBytes: Long,
         updatedIconDataUri: String?,
+        githubRepoUrl: String? = null,
         onProgress: (stage: String, fraction: Float) -> Unit
     ): Result<Unit> {
         val docPath = "apps/${app.id}/versions"
@@ -572,7 +582,7 @@ class StoreRepository(
             val isChunked = apkUri != null
             val normalizedUrl = if (isChunked) "" else MediaAndApkProcessor.normalizeDownloadUrl(directApkUrl).take(2000)
             if (!isChunked && normalizedUrl.isBlank()) {
-                return Result.failure(IllegalArgumentException("يرجى اختيار ملف APK الجديد أو إدخال رابط مباشر."))
+                return Result.failure(IllegalArgumentException("يرجى اختيار ملف APK الجديد أو إضافة مستودع GitHub صالح."))
             }
 
             val safeFileName = MediaAndApkProcessor.sanitizeApkFileName(
@@ -641,6 +651,9 @@ class StoreRepository(
             )
             if (!updatedIconDataUri.isNullOrBlank()) {
                 updateFields["iconUrl"] = updatedIconDataUri.take(195_000)
+            }
+            if (!githubRepoUrl.isNullOrBlank()) {
+                updateFields["githubRepoUrl"] = githubRepoUrl.trim().take(500)
             }
             appRef.update(updateFields).await()
 

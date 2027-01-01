@@ -15,6 +15,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.AppUpdateCheckState
 import com.example.data.AppUpdateManager
 import com.example.data.AppUpdateReleaseInfo
+import com.example.data.GitHubRepoFetcher
 import com.example.ui.screens.SettingsUpdatesSection
 import com.example.ui.theme.MrAliStoreTheme
 import org.junit.Assert.assertEquals
@@ -124,7 +125,7 @@ class AppUpdateManagerTest {
             releasePageUrl = AppUpdateManager.RELEASES_PAGE_URL
         )
 
-        var downloadClickedUrl: String? = null
+        var downloadedRelease: AppUpdateReleaseInfo? = null
         var autoToggleValue: Boolean? = null
 
         composeRule.setContent {
@@ -139,7 +140,7 @@ class AppUpdateManagerTest {
                         autoCheckEnabled = true,
                         lastCheckedAtMillis = System.currentTimeMillis(),
                         onCheckNow = {},
-                        onDownloadUpdate = { downloadClickedUrl = it },
+                        onDownloadUpdate = { downloadedRelease = it },
                         onOpenReleasesPage = {},
                         onToggleAutoCheck = { autoToggleValue = it },
                         currentVersionName = "1.0",
@@ -161,7 +162,7 @@ class AppUpdateManagerTest {
 
         composeRule.onNodeWithTag("settings_updates_available_card").assertIsDisplayed()
         composeRule.onNodeWithTag("settings_updates_download_button").performScrollTo().performClick()
-        assertEquals(release.apkDownloadUrl, downloadClickedUrl)
+        assertEquals(release, downloadedRelease)
 
         composeRule.onNodeWithTag("settings_updates_auto_switch").performScrollTo().performClick()
         assertEquals(false, autoToggleValue)
@@ -187,5 +188,45 @@ class AppUpdateManagerTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_updates_error_card").assertIsDisplayed()
         composeRule.onNodeWithTag("settings_updates_open_releases_button").assertIsDisplayed()
+    }
+
+    @Test
+    fun `GitHubRepoFetcher parses valid GitHub URLs and rejects invalid hosts`() {
+        val full = GitHubRepoFetcher.parseGitHubRepo("https://github.com/MisterAli-iq/MrAliStore")
+        assertNotNull(full)
+        assertEquals("MisterAli-iq", full!!.owner)
+        assertEquals("MrAliStore", full.repo)
+        assertEquals("https://github.com/MisterAli-iq/MrAliStore", full.canonicalUrl)
+
+        val releaseUrl = GitHubRepoFetcher.parseGitHubRepo(
+            "https://github.com/MisterAli-iq/MrAliStore/releases/download/v1.1/MrAliStore-v1.1.apk"
+        )
+        assertNotNull(releaseUrl)
+        assertEquals("MisterAli-iq/MrAliStore", releaseUrl!!.fullName)
+
+        val gitSuffix = GitHubRepoFetcher.parseGitHubRepo("github.com/MisterAli-iq/MrAliStore.git")
+        assertNotNull(gitSuffix)
+        assertEquals("MrAliStore", gitSuffix!!.repo)
+
+        val shorthand = GitHubRepoFetcher.parseGitHubRepo("MisterAli-iq/MrAliStore")
+        assertNotNull(shorthand)
+        assertEquals("https://github.com/MisterAli-iq/MrAliStore", shorthand!!.canonicalUrl)
+
+        // Reject non-GitHub hosts and traversal attempts
+        assertNull(GitHubRepoFetcher.parseGitHubRepo("https://evil.com/MisterAli-iq/MrAliStore"))
+        assertNull(GitHubRepoFetcher.parseGitHubRepo("https://github.com/only-owner"))
+        assertNull(GitHubRepoFetcher.parseGitHubRepo("https://github.com/../etc"))
+        assertNull(GitHubRepoFetcher.parseGitHubRepo("   "))
+    }
+
+    @Test
+    fun `GitHubRepoFetcher derives monotonic version codes`() {
+        val v10 = GitHubRepoFetcher.deriveMonotonicVersionCode("v1.0")
+        val v11 = GitHubRepoFetcher.deriveMonotonicVersionCode("1.1")
+        val v110 = GitHubRepoFetcher.deriveMonotonicVersionCode("v1.10.0")
+        val v20 = GitHubRepoFetcher.deriveMonotonicVersionCode("2.0")
+        assertTrue(v11 > v10)
+        assertTrue(v110 > v11)
+        assertTrue(v20 > v110)
     }
 }

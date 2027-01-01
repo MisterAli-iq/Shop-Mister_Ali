@@ -68,6 +68,7 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.config.StoreConfig
 import com.example.data.AppUpdateManager
+import com.example.data.AppUpdateReleaseInfo
 import com.example.data.DeveloperAuthManager
 import com.example.ui.components.StoreFooterBanner
 import com.example.ui.theme.SuccessContainer
@@ -85,6 +86,7 @@ fun SettingsScreen(
     snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onOpenDownloads: () -> Unit,
+    onDownloadSelfUpdate: (AppUpdateReleaseInfo) -> Unit,
     onAuthMessage: (String) -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -395,11 +397,8 @@ fun SettingsScreen(
                                 AppUpdateManager.checkForUpdates(context)
                             }
                         },
-                        onDownloadUpdate = { url ->
-                            val opened = AppUpdateManager.openExternalUrlSafely(context, url)
-                            if (!opened) {
-                                onAuthMessage("تعذر فتح رابط التحميل على هذا الجهاز.")
-                            }
+                        onDownloadUpdate = { release ->
+                            onDownloadSelfUpdate(release)
                         },
                         onOpenReleasesPage = { url ->
                             val opened = AppUpdateManager.openExternalUrlSafely(context, url)

@@ -35,9 +35,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Publish
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.UploadFile
@@ -60,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,16 +82,21 @@ import coil.request.ImageRequest
 import com.example.config.StoreConfig
 import com.example.data.ApkInspector
 import com.example.data.AppScreenshot
+import com.example.data.GitHubRepoAppInfo
+import com.example.data.GitHubRepoFetcher
 import com.example.data.InspectedApkInfo
 import com.example.data.MediaAndApkProcessor
 import com.example.data.StoreApp
 import com.example.ui.components.StoreAppIconImage
+import com.example.ui.theme.SuccessContainer
+import com.example.ui.theme.SuccessEmerald
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
@@ -122,7 +129,9 @@ fun DeveloperAppEditorScreen(
         directApkUrl: String,
         fileName: String,
         fileSizeBytes: Long,
-        screenshotDataUris: List<String>
+        screenshotDataUris: List<String>,
+        githubRepoUrl: String,
+        releaseNotes: String
     ) -> Unit,
     onSaveEdit: (
         app: StoreApp,
@@ -130,7 +139,8 @@ fun DeveloperAppEditorScreen(
         description: String,
         iconDataUri: String,
         newScreenshotDataUris: List<String>,
-        screenshotIdsToRemove: List<String>
+        screenshotIdsToRemove: List<String>,
+        githubRepoUrl: String
     ) -> Unit,
     onMessage: (String) -> Unit
 ) {
@@ -148,9 +158,15 @@ fun DeveloperAppEditorScreen(
     var packageName by remember(editingApp?.id) { mutableStateOf(editingApp?.packageName.orEmpty()) }
     var versionName by remember(editingApp?.id) { mutableStateOf(editingApp?.latestVersionName ?: "1.0.0") }
     var versionCode by remember(editingApp?.id) { mutableStateOf(editingApp?.latestVersionCode ?: 1L) }
+    var releaseNotes by remember(editingApp?.id) { mutableStateOf(editingApp?.latestReleaseNotes.orEmpty()) }
 
-    var useDirectLink by remember { mutableStateOf(false) }
-    var directApkUrl by remember { mutableStateOf("") }
+    var useGitHubRepo by remember { mutableStateOf(false) }
+    var repoUrlInput by remember(editingApp?.id) { mutableStateOf(editingApp?.githubRepoUrl.orEmpty()) }
+    var fetchedRepoInfo by remember { mutableStateOf<GitHubRepoAppInfo?>(null) }
+    var isFetchingRepo by remember { mutableStateOf(false) }
+    var repoFetchError by remember { mutableStateOf<String?>(null) }
+    var lastAutoFetchedCanonical by remember { mutableStateOf<String?>(null) }
+
     var inspectedApk by remember { mutableStateOf<InspectedApkInfo?>(null) }
     var isInspectingApk by remember { mutableStateOf(false) }
     var isGeneratingAi by remember { mutableStateOf(false) }
@@ -161,6 +177,53 @@ fun DeveloperAppEditorScreen(
 
     val visibleExistingScreenshots = remember(existingScreenshots, removedExistingScreenshotIds) {
         existingScreenshots.filterNot { it.id in removedExistingScreenshotIds }
+    }
+
+    fun fetchFromGitHubRepo(inputUrl: String, showSuccessToast: Boolean = true) {
+        if (isFetchingRepo) return
+        val parsed = GitHubRepoFetcher.parseGitHubRepo(inputUrl)
+        if (parsed == null) {
+            repoFetchError = "يرجى إدخال رابط مستودع GitHub صحيح (مثال: https://github.com/user/repo)."
+            return
+        }
+        isFetchingRepo = true
+        repoFetchError = null
+        lastAutoFetchedCanonical = parsed.canonicalUrl
+        scope.launch {
+            val res = GitHubRepoFetcher.fetchRepositoryAppInfo(inputUrl)
+            isFetchingRepo = false
+            res.fold(
+                onSuccess = { info ->
+                    fetchedRepoInfo = info
+                    repoUrlInput = info.repoRef.canonicalUrl
+                    name = info.appName
+                    description = info.description
+                    if (info.iconUrl.isNotBlank()) iconDataUri = info.iconUrl
+                    if (info.packageName.isNotBlank()) packageName = info.packageName
+                    versionName = info.versionName
+                    versionCode = info.versionCode
+                    releaseNotes = info.releaseNotes
+                    if (showSuccessToast) {
+                        onMessage("تم جلب معلومات التطبيق وآخر إصدار (v${info.versionName}) تلقائياً ✓")
+                    }
+                },
+                onFailure = { err ->
+                    fetchedRepoInfo = null
+                    repoFetchError = err.localizedMessage ?: "تعذر جلب معلومات المستودع."
+                }
+            )
+        }
+    }
+
+    // Automatically fetch repository metadata when a valid full GitHub repo URL is pasted/typed
+    LaunchedEffect(repoUrlInput, useGitHubRepo, isEditMode) {
+        if (isEditMode || !useGitHubRepo) return@LaunchedEffect
+        val trimmed = repoUrlInput.trim()
+        if (!trimmed.contains("github.com/", ignoreCase = true)) return@LaunchedEffect
+        val parsed = GitHubRepoFetcher.parseGitHubRepo(trimmed) ?: return@LaunchedEffect
+        if (parsed.canonicalUrl == lastAutoFetchedCanonical && fetchedRepoInfo != null) return@LaunchedEffect
+        delay(650L)
+        fetchFromGitHubRepo(trimmed, showSuccessToast = true)
     }
 
     // APK picker (OpenDocument — zero storage permissions, unlimited size)
@@ -355,7 +418,7 @@ fun DeveloperAppEditorScreen(
                     }
                 }
 
-                // 1. APK Picker (only for publishing new app — auto extracts icon, name & version)
+                // 1. APK Picker or GitHub Repository Auto-Fetch
                 if (!isEditMode) {
                     Surface(
                         shape = RoundedCornerShape(20.dp),
@@ -368,41 +431,45 @@ fun DeveloperAppEditorScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = "ملف التطبيق (APK)",
+                                text = "مصدر التطبيق (APK أو مستودع)",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
                             )
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FilledTonalButton(
-                                    onClick = { useDirectLink = false },
+                                    onClick = { useGitHubRepo = false },
                                     enabled = !isBusy,
                                     colors = ButtonDefaults.filledTonalButtonColors(
-                                        containerColor = if (!useDirectLink) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                                        contentColor = if (!useDirectLink) Color.White else MaterialTheme.colorScheme.onSurface
+                                        containerColor = if (!useGitHubRepo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                        contentColor = if (!useGitHubRepo) Color.White else MaterialTheme.colorScheme.onSurface
                                     ),
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("editor_apk_mode_button")
                                 ) {
                                     Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("رفع ملف APK")
+                                    Text("رفع ملف APK", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 FilledTonalButton(
-                                    onClick = { useDirectLink = true },
+                                    onClick = { useGitHubRepo = true },
                                     enabled = !isBusy,
                                     colors = ButtonDefaults.filledTonalButtonColors(
-                                        containerColor = if (useDirectLink) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                                        contentColor = if (useDirectLink) Color.White else MaterialTheme.colorScheme.onSurface
+                                        containerColor = if (useGitHubRepo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                        contentColor = if (useGitHubRepo) Color.White else MaterialTheme.colorScheme.onSurface
                                     ),
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("editor_repo_mode_button")
                                 ) {
-                                    Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("رابط مباشر")
+                                    Text("إضافة مستودع", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
 
-                            if (!useDirectLink) {
+                            if (!useGitHubRepo) {
                                 OutlinedButton(
                                     onClick = {
                                         apkPicker.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
@@ -437,15 +504,162 @@ fun DeveloperAppEditorScreen(
                                 )
                             } else {
                                 OutlinedTextField(
-                                    value = directApkUrl,
-                                    onValueChange = { directApkUrl = it },
-                                    label = { Text("رابط تحميل APK المباشر") },
+                                    value = repoUrlInput,
+                                    onValueChange = {
+                                        repoUrlInput = it
+                                        repoFetchError = null
+                                        if (fetchedRepoInfo != null &&
+                                            GitHubRepoFetcher.parseGitHubRepo(it)?.canonicalUrl != fetchedRepoInfo?.repoRef?.canonicalUrl
+                                        ) {
+                                            fetchedRepoInfo = null
+                                        }
+                                    },
+                                    label = { Text("رابط مستودع GitHub") },
+                                    placeholder = { Text("https://github.com/user/repo") },
                                     singleLine = true,
-                                    enabled = !isBusy,
+                                    enabled = !isBusy && !isFetchingRepo,
                                     shape = RoundedCornerShape(14.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .testTag("editor_direct_url_input")
+                                        .testTag("editor_repo_url_input")
+                                )
+
+                                FilledTonalButton(
+                                    onClick = { fetchFromGitHubRepo(repoUrlInput, showSuccessToast = true) },
+                                    enabled = !isBusy && !isFetchingRepo && repoUrlInput.isNotBlank(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(vertical = 12.dp, horizontal = 14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("editor_fetch_repo_button")
+                                ) {
+                                    if (isFetchingRepo) {
+                                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("جاري جلب معلومات التطبيق وآخر إصدار...")
+                                    } else {
+                                        Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("جلب معلومات التطبيق تلقائياً", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+
+                                if (!repoFetchError.isNullOrBlank()) {
+                                    Text(
+                                        text = repoFetchError!!,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+
+                                val repoInfo = fetchedRepoInfo
+                                if (repoInfo != null) {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = SuccessContainer,
+                                        border = BorderStroke(1.dp, SuccessEmerald.copy(alpha = 0.4f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("editor_repo_fetched_card")
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.CheckCircle,
+                                                    contentDescription = null,
+                                                    tint = SuccessEmerald,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Text(
+                                                    text = "تم ربط المستودع: ${repoInfo.repoRef.fullName}",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = SuccessEmerald,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                            Text(
+                                                text = "الإصدار: v${repoInfo.versionName}  •  ${repoInfo.apkFileName} (${StoreConfig.formatFileSize(repoInfo.apkSizeBytes)})",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = "سيتم جلب التحديثات الجديدة تلقائياً من هذا المستودع والتنزيل مباشرة داخل المتجر.",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Text(
+                                        text = "أضف رابط مستودع GitHub العام وسنجلب تلقائياً اسم التطبيق، الوصف، الأيقونة، وآخر إصدار APK مع مزامنة التحديثات والتنزيل داخل المتجر.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Edit mode: optional GitHub repo link for automatic updates
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "مستودع GitHub للتحديث التلقائي (اختياري)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            OutlinedTextField(
+                                value = repoUrlInput,
+                                onValueChange = {
+                                    repoUrlInput = it
+                                    repoFetchError = null
+                                },
+                                label = { Text("رابط المستودع") },
+                                placeholder = { Text("https://github.com/user/repo") },
+                                singleLine = true,
+                                enabled = !isBusy && !isFetchingRepo,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("editor_edit_repo_url_input")
+                            )
+                            if (repoUrlInput.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = { fetchFromGitHubRepo(repoUrlInput, showSuccessToast = true) },
+                                    enabled = !isBusy && !isFetchingRepo,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    if (isFetchingRepo) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("جاري جلب البيانات...")
+                                    } else {
+                                        Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("تحديث البيانات من المستودع")
+                                    }
+                                }
+                            }
+                            if (!repoFetchError.isNullOrBlank()) {
+                                Text(
+                                    text = repoFetchError!!,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
                                 )
                             }
                         }
@@ -618,26 +832,55 @@ fun DeveloperAppEditorScreen(
                 // 4. Primary Publish / Save CTA
                 Button(
                     onClick = {
-                        if (name.isBlank()) {
-                            onMessage("يرجى إدخال اسم التطبيق.")
-                            return@Button
-                        }
                         if (isEditMode && editingApp != null) {
+                            if (name.isBlank()) {
+                                onMessage("يرجى إدخال اسم التطبيق.")
+                                return@Button
+                            }
+                            val normalizedRepo = GitHubRepoFetcher.parseGitHubRepo(repoUrlInput)?.canonicalUrl
+                                ?: repoUrlInput.trim()
                             onSaveEdit(
                                 editingApp,
                                 name,
                                 description,
                                 iconDataUri,
                                 newScreenshots,
-                                removedExistingScreenshotIds.toList()
+                                removedExistingScreenshotIds.toList(),
+                                normalizedRepo
                             )
-                        } else {
-                            if (!useDirectLink && inspectedApk == null) {
-                                onMessage("يرجى اختيار ملف APK أو التبديل إلى رابط مباشر.")
+                        } else if (useGitHubRepo) {
+                            val info = fetchedRepoInfo
+                            if (info == null) {
+                                if (repoUrlInput.isBlank()) {
+                                    onMessage("يرجى إدخال رابط مستودع GitHub أولاً.")
+                                } else {
+                                    fetchFromGitHubRepo(repoUrlInput, showSuccessToast = true)
+                                }
                                 return@Button
                             }
-                            if (useDirectLink && directApkUrl.isBlank()) {
-                                onMessage("يرجى إدخال رابط APK المباشر.")
+                            val finalName = name.trim().ifBlank { info.appName }
+                            onPublishNew(
+                                finalName,
+                                description.ifBlank { info.description },
+                                packageName.ifBlank { info.packageName },
+                                iconDataUri.ifBlank { info.iconUrl },
+                                versionName.ifBlank { info.versionName },
+                                versionCode.coerceAtLeast(info.versionCode),
+                                null,
+                                info.apkDownloadUrl,
+                                info.apkFileName,
+                                info.apkSizeBytes,
+                                newScreenshots,
+                                info.repoRef.canonicalUrl,
+                                releaseNotes.ifBlank { info.releaseNotes }
+                            )
+                        } else {
+                            if (name.isBlank()) {
+                                onMessage("يرجى إدخال اسم التطبيق.")
+                                return@Button
+                            }
+                            if (inspectedApk == null) {
+                                onMessage("يرجى اختيار ملف APK أو التبديل إلى إضافة مستودع.")
                                 return@Button
                             }
                             onPublishNew(
@@ -647,15 +890,17 @@ fun DeveloperAppEditorScreen(
                                 iconDataUri,
                                 versionName,
                                 versionCode,
-                                if (useDirectLink) null else inspectedApk?.uri,
-                                if (useDirectLink) directApkUrl else "",
+                                inspectedApk?.uri,
+                                "",
                                 inspectedApk?.fileName ?: "${name.trim()}_v$versionName.apk",
                                 inspectedApk?.fileSizeBytes ?: 0L,
-                                newScreenshots
+                                newScreenshots,
+                                "",
+                                releaseNotes
                             )
                         }
                     },
-                    enabled = !isBusy && !isInspectingApk && !isProcessingImages,
+                    enabled = !isBusy && !isInspectingApk && !isProcessingImages && !isFetchingRepo,
                     shape = RoundedCornerShape(16.dp),
                     contentPadding = PaddingValues(vertical = 15.dp),
                     modifier = Modifier

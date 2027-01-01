@@ -108,7 +108,7 @@ object FavoriteUpdateNotifier {
         )
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_notification_update)
             .setContentTitle("تحديث جديد لتطبيق ${app.name}")
             .setContentText("الإصدار ${app.latestVersionName} متوفر الآن في متجر مستر علي — اضغط للتحديث")
             .setStyle(

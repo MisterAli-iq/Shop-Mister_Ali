@@ -236,7 +236,13 @@ private fun StoreShell(
         AppUpdateManager.checkSilentlyIfDue(context)
     }
 
-    // Automatically check installed favorited apps for updates whenever catalog or favorites change
+    // Automatically sync GitHub Releases for repo-linked apps & notify favorited installed updates
+    LaunchedEffect(allAppsState) {
+        if (allAppsState is UiState.Success) {
+            viewModel.syncGitHubLinkedApps(context)
+        }
+    }
+
     LaunchedEffect(allAppsState, userPrefs.favoriteAppIds, userPrefs.downloadedVersions) {
         viewModel.checkAndNotifyFavoriteUpdates(context)
     }
@@ -300,7 +306,7 @@ private fun StoreShell(
                     },
                     onTogglePublished = { app -> viewModel.toggleAppPublished(app) },
                     onDeleteApp = { app -> viewModel.deleteApp(app) },
-                    onPublishUpdate = { app, verName, verCode, notes, apkUri, directUrl, fileName, fileSize, iconDataUri ->
+                    onPublishUpdate = { app, verName, verCode, notes, apkUri, directUrl, fileName, fileSize, iconDataUri, repoUrl ->
                         viewModel.publishAppVersionUpdate(
                             context = context,
                             app = app,
@@ -311,7 +317,8 @@ private fun StoreShell(
                             directApkUrl = directUrl,
                             fileName = fileName,
                             fileSizeBytes = fileSize,
-                            updatedIconDataUri = iconDataUri
+                            updatedIconDataUri = iconDataUri,
+                            githubRepoUrl = repoUrl
                         )
                     }
                 )
@@ -335,7 +342,7 @@ private fun StoreShell(
                         viewModel.setEditingAppId(null)
                         currentRoute = StoreRoute.DeveloperDashboard
                     },
-                    onPublishNew = { name, desc, pkg, iconUri, verName, verCode, apkUri, directUrl, fileName, fileSize, shots ->
+                    onPublishNew = { name, desc, pkg, iconUri, verName, verCode, apkUri, directUrl, fileName, fileSize, shots, repoUrl, notes ->
                         viewModel.publishNewApp(
                             context = context,
                             name = name,
@@ -349,13 +356,15 @@ private fun StoreShell(
                             fileName = fileName,
                             fileSizeBytes = fileSize,
                             screenshotDataUris = shots,
+                            githubRepoUrl = repoUrl,
+                            releaseNotes = notes,
                             onSuccess = {
                                 viewModel.setEditingAppId(null)
                                 currentRoute = StoreRoute.DeveloperDashboard
                             }
                         )
                     },
-                    onSaveEdit = { app, name, desc, iconUri, newShots, removedIds ->
+                    onSaveEdit = { app, name, desc, iconUri, newShots, removedIds, repoUrl ->
                         viewModel.saveAppEdits(
                             app = app,
                             name = name,
@@ -363,6 +372,7 @@ private fun StoreShell(
                             iconDataUri = iconUri,
                             newScreenshotDataUris = newShots,
                             screenshotIdsToRemove = removedIds,
+                            githubRepoUrl = repoUrl,
                             onSuccess = {
                                 viewModel.setEditingAppId(null)
                                 currentRoute = StoreRoute.DeveloperDashboard
@@ -383,6 +393,10 @@ private fun StoreShell(
                 snackbarHostState = snackbarHostState,
                 onBack = { currentRoute = StoreRoute.Storefront },
                 onOpenDownloads = { currentRoute = StoreRoute.Downloads },
+                onDownloadSelfUpdate = { release ->
+                    viewModel.downloadSelfUpdateInApp(context, release)
+                    currentRoute = StoreRoute.Downloads
+                },
                 onAuthMessage = { viewModel.showMessage(it) }
             )
         }

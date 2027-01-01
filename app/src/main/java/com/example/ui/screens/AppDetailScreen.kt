@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Api
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
@@ -324,6 +325,31 @@ fun AppDetailScreen(
                                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                             )
+                                        }
+                                        if (app.githubRepoUrl.isNotBlank()) {
+                                            Surface(
+                                                shape = RoundedCornerShape(50),
+                                                color = SuccessContainer
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.CloudSync,
+                                                        contentDescription = null,
+                                                        tint = SuccessEmerald,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    Text(
+                                                        text = "تحديث تلقائي",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = SuccessEmerald,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                     if (app.shortDescription.isNotBlank()) {
@@ -637,24 +663,11 @@ fun AppDetailScreen(
                     items(versions, key = { it.id }) { ver ->
                         val isLatest = ver.id == app.latestVersionId
                         val versionDownloadFraction = activeDownloadProgressMap[ver.id]
-                        val openUrlAction: (() -> Unit)? =
-                            if (ver.storageType == "url" && ver.apkUrl.isNotBlank()) {
-                                {
-                                    openUrlInBrowser(
-                                        context,
-                                        MediaAndApkProcessor.normalizeDownloadUrl(ver.apkUrl),
-                                        onMessage
-                                    )
-                                }
-                            } else {
-                                null
-                            }
                         VersionHistoryCard(
                             version = ver,
                             isLatest = isLatest,
                             downloadFraction = versionDownloadFraction,
-                            onDownload = { onDownloadVersion(app, ver) },
-                            onOpenInBrowser = openUrlAction
+                            onDownload = { onDownloadVersion(app, ver) }
                         )
                     }
                 }
@@ -736,8 +749,7 @@ private fun VersionHistoryCard(
     version: AppVersion,
     isLatest: Boolean,
     downloadFraction: Float?,
-    onDownload: () -> Unit,
-    onOpenInBrowser: (() -> Unit)?
+    onDownload: () -> Unit
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -818,32 +830,15 @@ private fun VersionHistoryCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                FilledTonalButton(
+                    onClick = onDownload,
+                    enabled = downloadFraction == null,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.testTag("download_version_button_${version.id}")
                 ) {
-                    if (onOpenInBrowser != null) {
-                        IconButton(
-                            onClick = onOpenInBrowser,
-                            modifier = Modifier.testTag("open_version_browser_button_${version.id}")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.OpenInBrowser,
-                                contentDescription = "فتح رابط التحميل بالمتصفح",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-                    FilledTonalButton(
-                        onClick = onDownload,
-                        enabled = downloadFraction == null,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                        modifier = Modifier.testTag("download_version_button_${version.id}")
-                    ) {
-                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (downloadFraction != null) "${(downloadFraction * 100).toInt()}%" else "تحميل")
-                    }
+                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (downloadFraction != null) "${(downloadFraction * 100).toInt()}%" else "تحميل")
                 }
             }
         }

@@ -56,6 +56,7 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.data.AppUpdateCheckState
 import com.example.data.AppUpdateManager
+import com.example.data.AppUpdateReleaseInfo
 import com.example.ui.theme.SuccessContainer
 import com.example.ui.theme.SuccessEmerald
 import com.example.ui.theme.WarningAmber
@@ -63,7 +64,7 @@ import com.example.ui.theme.WarningContainer
 
 /**
  * Collapsible "تحديثات التطبيق" card for SettingsScreen, collapsed by default,
- * displaying live GitHub Release update status, changelog, download action, and auto-check toggle.
+ * displaying live GitHub Release update status, changelog, in-app download action, and auto-check toggle.
  */
 @Composable
 fun SettingsUpdatesSection(
@@ -71,7 +72,7 @@ fun SettingsUpdatesSection(
     autoCheckEnabled: Boolean,
     lastCheckedAtMillis: Long,
     onCheckNow: () -> Unit,
-    onDownloadUpdate: (String) -> Unit,
+    onDownloadUpdate: (AppUpdateReleaseInfo) -> Unit,
     onOpenReleasesPage: (String) -> Unit,
     onToggleAutoCheck: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
@@ -341,9 +342,9 @@ fun SettingsUpdatesSection(
                                         )
                                     }
 
-                                    val downloadTarget = rel.apkDownloadUrl.ifBlank { rel.releasePageUrl }
                                     Button(
-                                        onClick = { onDownloadUpdate(downloadTarget) },
+                                        onClick = { onDownloadUpdate(rel) },
+                                        enabled = rel.apkDownloadUrl.isNotBlank(),
                                         shape = RoundedCornerShape(12.dp),
                                         contentPadding = PaddingValues(vertical = 12.dp, horizontal = 14.dp),
                                         modifier = Modifier
