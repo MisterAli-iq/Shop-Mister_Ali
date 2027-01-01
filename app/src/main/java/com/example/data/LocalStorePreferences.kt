@@ -3,6 +3,7 @@ package com.example.data
 import android.annotation.SuppressLint
 import android.content.Context
 import android.provider.Settings
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -28,6 +29,8 @@ class LocalStorePreferences(private val context: Context) {
     private val keyFallbackDeviceId = stringPreferencesKey("fallback_device_install_id")
     private val keyFavoriteAppIds = stringSetPreferencesKey("favorite_app_ids")
     private val keyNotifiedFavoriteUpdates = stringSetPreferencesKey("notified_favorite_updates")
+    private val keyAutoInstallEnabled = booleanPreferencesKey("auto_install_enabled")
+    private val keyDeleteApkAfterInstall = booleanPreferencesKey("delete_apk_after_install")
 
     val preferencesFlow: Flow<UserStorePreferences> = context.storePrefsDataStore.data
         .map { prefs ->
@@ -40,6 +43,8 @@ class LocalStorePreferences(private val context: Context) {
             val countedIds = prefs[keyCountedAppIds] ?: emptySet()
             val favoriteIds = prefs[keyFavoriteAppIds] ?: emptySet()
             val notifiedKeys = prefs[keyNotifiedFavoriteUpdates] ?: emptySet()
+            val autoInstall = prefs[keyAutoInstallEnabled] ?: false
+            val deleteAfterInstall = prefs[keyDeleteApkAfterInstall] ?: false
             UserStorePreferences(
                 selectedCategory = category,
                 selectedSort = sort,
@@ -47,7 +52,9 @@ class LocalStorePreferences(private val context: Context) {
                 downloadHistory = history,
                 countedDownloadAppIds = countedIds,
                 favoriteAppIds = favoriteIds,
-                notifiedFavoriteUpdateKeys = notifiedKeys
+                notifiedFavoriteUpdateKeys = notifiedKeys,
+                autoInstallEnabled = autoInstall,
+                deleteApkAfterInstall = deleteAfterInstall
             )
         }
         .catch {
@@ -130,6 +137,18 @@ class LocalStorePreferences(private val context: Context) {
         }
     }
 
+    suspend fun setAutoInstallEnabled(enabled: Boolean) {
+        context.storePrefsDataStore.edit { prefs ->
+            prefs[keyAutoInstallEnabled] = enabled
+        }
+    }
+
+    suspend fun setDeleteApkAfterInstall(enabled: Boolean) {
+        context.storePrefsDataStore.edit { prefs ->
+            prefs[keyDeleteApkAfterInstall] = enabled
+        }
+    }
+
     suspend fun recordDownload(appId: String, versionName: String, versionCode: Long) {
         context.storePrefsDataStore.edit { prefs ->
             val currentMap = parseDownloadRecords(prefs[keyDownloadedVersionsJson].orEmpty()).toMutableMap()
@@ -186,6 +205,7 @@ class LocalStorePreferences(private val context: Context) {
                 JSONObject().apply {
                     put("id", item.id)
                     put("appId", item.appId)
+                    put("packageName", item.packageName)
                     put("appName", item.appName)
                     // Avoid bloating DataStore with huge base64 strings if > 40KB; keep HTTPS icons
                     put("appIconUrl", if (item.appIconUrl.length <= 45_000) item.appIconUrl else "")
@@ -225,6 +245,7 @@ class LocalStorePreferences(private val context: Context) {
                     InAppDownloadItem(
                         id = obj.optString("id"),
                         appId = obj.optString("appId"),
+                        packageName = obj.optString("packageName"),
                         appName = obj.optString("appName"),
                         appIconUrl = obj.optString("appIconUrl"),
                         versionId = obj.optString("versionId"),

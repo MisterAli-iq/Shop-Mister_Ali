@@ -38,6 +38,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,6 +48,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -54,7 +57,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
 import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.config.StoreConfig
 import com.example.data.MediaAndApkProcessor
 import com.example.ui.theme.WarningAmber
@@ -88,7 +93,29 @@ fun StoreAppIconImage(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val model = remember(iconUrl) { MediaAndApkProcessor.toCoilModel(iconUrl) }
+    val sizePx = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(64) }
+    val cacheKey = remember(iconUrl) { MediaAndApkProcessor.coilCacheKey(iconUrl) }
+    val model by produceState(
+        initialValue = MediaAndApkProcessor.getCachedCoilModel(iconUrl),
+        key1 = cacheKey
+    ) {
+        if (value == null && iconUrl.isNotBlank()) {
+            value = MediaAndApkProcessor.toCoilModelAsync(iconUrl)
+        }
+    }
+    val imageRequest = remember(context, model, cacheKey, sizePx) {
+        model?.let { data ->
+            ImageRequest.Builder(context)
+                .data(data)
+                .memoryCacheKey("${cacheKey}_$sizePx")
+                .diskCachePolicy(CachePolicy.ENABLED)
+                .memoryCachePolicy(CachePolicy.ENABLED)
+                .size(sizePx)
+                .precision(Precision.INEXACT)
+                .crossfade(false)
+                .build()
+        }
+    }
 
     Box(
         modifier = modifier
@@ -109,12 +136,9 @@ fun StoreAppIconImage(
             ),
         contentAlignment = Alignment.Center
     ) {
-        if (model != null) {
+        if (imageRequest != null) {
             AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(model)
-                    .crossfade(220)
-                    .build(),
+                model = imageRequest,
                 contentDescription = "أيقونة $appName",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.size(size)

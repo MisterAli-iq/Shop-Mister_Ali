@@ -29,15 +29,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Api
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Refresh
@@ -50,6 +53,7 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -72,6 +76,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -92,13 +97,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
 import coil.request.ImageRequest
-import com.example.BuildConfig
+import coil.size.Precision
 import com.example.config.StoreConfig
 import com.example.data.AppScreenshot
 import com.example.data.AppVersion
+import com.example.data.InAppDownloadItem
+import com.example.data.InstalledAppInfo
+import com.example.data.InstalledAppManager
 import com.example.data.LiveUpdateCheckResult
-import com.example.data.LocalDownloadRecord
 import com.example.data.MediaAndApkProcessor
 import com.example.data.StoreApp
 import com.example.data.UiState
@@ -108,8 +116,10 @@ import com.example.ui.components.UpdateAvailableBanner
 import com.example.ui.components.copyTextToClipboard
 import com.example.ui.components.openUrlInBrowser
 import com.example.ui.components.shareTextLink
+import com.example.ui.theme.ErrorCrimson
 import com.example.ui.theme.SuccessContainer
 import com.example.ui.theme.SuccessEmerald
+import com.example.ui.theme.WarningAmber
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -118,7 +128,11 @@ fun AppDetailScreen(
     versions: List<AppVersion>,
     screenshots: List<AppScreenshot>,
     isFavorite: Boolean,
-    localDownloadRecord: LocalDownloadRecord?,
+    installedAppInfo: InstalledAppInfo?,
+    readyToInstallDownload: InAppDownloadItem?,
+    isInstalling: Boolean,
+    existingDownloadIds: Set<String>,
+    completedDownloadsByVersionId: Map<String, InAppDownloadItem>,
     databaseId: String,
     activeDownloadProgressMap: Map<String, Float>,
     activeDownloadCount: Int,
@@ -130,6 +144,9 @@ fun AppDetailScreen(
     onToggleFavorite: (StoreApp) -> Unit,
     onDownloadLatest: (StoreApp) -> Unit,
     onDownloadVersion: (StoreApp, AppVersion) -> Unit,
+    onOpenInstalledApp: (String) -> Unit,
+    onUninstallApp: (String) -> Unit,
+    onInstallApk: (InAppDownloadItem) -> Unit,
     onTestUpdateCheckEndpoint: (StoreApp) -> Unit,
     onMessage: (String) -> Unit
 ) {
@@ -235,15 +252,21 @@ fun AppDetailScreen(
             return@Scaffold
         }
 
-        val isSelfApp = app.storeSelfApp || app.packageName.equals(BuildConfig.APPLICATION_ID, ignoreCase = true)
-        val hasLocalUserUpdate = when {
-            isSelfApp -> app.latestVersionCode > BuildConfig.VERSION_CODE.toLong() ||
-                StoreConfig.compareSemanticVersions(app.latestVersionName, BuildConfig.VERSION_NAME) > 0
-            localDownloadRecord != null -> app.latestVersionCode > localDownloadRecord.versionCode ||
-                StoreConfig.compareSemanticVersions(app.latestVersionName, localDownloadRecord.versionName) > 0
-            else -> false
-        }
-        val showUpdateNotice = hasLocalUserUpdate || app.versionsCount > 1L
+        val hasInstalledUpdate = installedAppInfo != null && InstalledAppManager.isUpdateAvailable(
+            installedVersionName = installedAppInfo.versionName,
+            installedVersionCode = installedAppInfo.versionCode,
+            remoteVersionName = app.latestVersionName,
+            remoteVersionCode = app.latestVersionCode
+        )
+        val isApkReadyToInstall = readyToInstallDownload != null &&
+            (installedAppInfo == null || InstalledAppManager.isUpdateAvailable(
+                installedVersionName = installedAppInfo.versionName,
+                installedVersionCode = installedAppInfo.versionCode,
+                remoteVersionName = readyToInstallDownload.versionName,
+                remoteVersionCode = readyToInstallDownload.versionCode
+            ))
+        val canUninstallInstalledApp = installedAppInfo != null &&
+            !installedAppInfo.packageName.equals(context.packageName, ignoreCase = true)
         val directWebUrl = StoreConfig.appDirectWebUrl(app.id)
         val deepLinkUrl = StoreConfig.appDeepLinkUrl(app.id)
         val updateCheckEndpoint = StoreConfig.appUpdateCheckUrl(databaseId, app.id)
@@ -261,20 +284,22 @@ fun AppDetailScreen(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                // 1. Update Alert Banner
-                if (showUpdateNotice) {
+                // 1. Update Alert Banner (inside the app page itself, only when this installed app has an update)
+                if (hasInstalledUpdate) {
                     item(key = "update_banner") {
                         UpdateAvailableBanner(
                             title = "يوجد تحديث جديد",
                             appName = app.name,
                             newVersion = app.latestVersionName,
                             updateDate = StoreConfig.formatArabicDate(app.lastVersionAt ?: app.updatedAt),
-                            installedVersion = when {
-                                isSelfApp && hasLocalUserUpdate -> BuildConfig.VERSION_NAME
-                                hasLocalUserUpdate -> localDownloadRecord?.versionName
-                                else -> null
-                            },
-                            onUpdateClick = { onDownloadLatest(app) }
+                            installedVersion = installedAppInfo?.versionName,
+                            onUpdateClick = {
+                                if (isApkReadyToInstall && readyToInstallDownload != null) {
+                                    onInstallApk(readyToInstallDownload)
+                                } else {
+                                    onDownloadLatest(app)
+                                }
+                            }
                         )
                     }
                 }
@@ -405,31 +430,85 @@ fun AppDetailScreen(
                                         .height(8.dp)
                                         .clip(RoundedCornerShape(8.dp))
                                 )
+                            } else if (isInstalling) {
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(8.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                )
                             }
 
-                            // Primary Download Latest Button + Favorite Button side by side
+                            // Primary State-Aware CTA Button + Favorite Button side by side
+                            val primaryTag = when {
+                                isInstalling -> "detail_install_apk_button"
+                                isDownloadingLatest -> "detail_download_latest_button"
+                                isApkReadyToInstall -> "detail_install_apk_button"
+                                hasInstalledUpdate -> "detail_update_now_button"
+                                installedAppInfo != null -> "detail_open_app_button"
+                                else -> "detail_download_latest_button"
+                            }
+                            val primaryLabel = when {
+                                isInstalling -> "جاري التثبيت داخل المتجر..."
+                                latestDownloadFraction != null -> "جاري التنزيل... ${(latestDownloadFraction * 100).toInt()}%"
+                                isApkReadyToInstall && readyToInstallDownload != null -> "تثبيت (${readyToInstallDownload.versionName})"
+                                hasInstalledUpdate -> "تحديث الآن (${app.latestVersionName})"
+                                installedAppInfo != null -> "فتح التطبيق"
+                                else -> "تنزيل أحدث إصدار (${app.latestVersionName})"
+                            }
+                            val primaryIcon = when {
+                                isInstalling -> Icons.Filled.InstallMobile
+                                isDownloadingLatest -> Icons.Filled.Download
+                                isApkReadyToInstall -> Icons.Filled.InstallMobile
+                                hasInstalledUpdate -> Icons.Filled.SystemUpdate
+                                installedAppInfo != null -> Icons.AutoMirrored.Filled.OpenInNew
+                                else -> Icons.Filled.Download
+                            }
+                            val primaryColor = when {
+                                isInstalling -> SuccessEmerald
+                                isApkReadyToInstall -> SuccessEmerald
+                                hasInstalledUpdate -> WarningAmber
+                                installedAppInfo != null -> SuccessEmerald
+                                else -> MaterialTheme.colorScheme.primary
+                            }
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Button(
-                                    onClick = { onDownloadLatest(app) },
-                                    enabled = !isDownloadingLatest,
+                                    onClick = {
+                                        when {
+                                            isApkReadyToInstall && readyToInstallDownload != null -> onInstallApk(readyToInstallDownload)
+                                            hasInstalledUpdate -> onDownloadLatest(app)
+                                            installedAppInfo != null -> onOpenInstalledApp(installedAppInfo.packageName)
+                                            else -> onDownloadLatest(app)
+                                        }
+                                    },
+                                    enabled = !isDownloadingLatest && !isInstalling,
                                     shape = RoundedCornerShape(14.dp),
                                     contentPadding = PaddingValues(vertical = 14.dp, horizontal = 12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = primaryColor,
+                                        contentColor = Color.White
+                                    ),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .testTag("detail_download_latest_button")
+                                        .testTag(primaryTag)
                                 ) {
-                                    Icon(Icons.Filled.Download, contentDescription = null)
+                                    if (isInstalling) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
+                                            color = Color.White
+                                        )
+                                    } else {
+                                        Icon(primaryIcon, contentDescription = null)
+                                    }
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        text = when {
-                                            latestDownloadFraction != null -> "جاري التنزيل... ${(latestDownloadFraction * 100).toInt()}%"
-                                            hasLocalUserUpdate -> "تحديث الآن (${app.latestVersionName})"
-                                            else -> "تحميل أحدث إصدار (${app.latestVersionName})"
-                                        },
+                                        text = primaryLabel,
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
@@ -459,6 +538,34 @@ fun AppDetailScreen(
                                             )
                                         }
                                     }
+                                }
+                            }
+
+                            // Uninstall button when the app is installed on this device
+                            if (canUninstallInstalledApp && installedAppInfo != null) {
+                                OutlinedButton(
+                                    onClick = { onUninstallApp(installedAppInfo.packageName) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(1.dp, ErrorCrimson.copy(alpha = 0.65f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        contentColor = ErrorCrimson
+                                    ),
+                                    contentPadding = PaddingValues(vertical = 12.dp, horizontal = 14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("detail_uninstall_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.DeleteOutline,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = "إلغاء التثبيت",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
                                 }
                             }
 
@@ -531,8 +638,27 @@ fun AppDetailScreen(
                                 contentPadding = PaddingValues(vertical = 4.dp)
                             ) {
                                 itemsIndexed(screenshots, key = { _, s -> s.id }) { idx, shot ->
-                                    val coilModel = remember(shot.imageUrl) {
-                                        MediaAndApkProcessor.toCoilModel(shot.imageUrl)
+                                    val cacheKey = remember(shot.imageUrl) { MediaAndApkProcessor.coilCacheKey(shot.imageUrl) }
+                                    val coilModel by produceState(
+                                        initialValue = MediaAndApkProcessor.getCachedCoilModel(shot.imageUrl),
+                                        key1 = cacheKey
+                                    ) {
+                                        if (value == null && shot.imageUrl.isNotBlank()) {
+                                            value = MediaAndApkProcessor.toCoilModelAsync(shot.imageUrl)
+                                        }
+                                    }
+                                    val thumbRequest = remember(context, coilModel, cacheKey) {
+                                        coilModel?.let { data ->
+                                            ImageRequest.Builder(context)
+                                                .data(data)
+                                                .memoryCacheKey("shot_${cacheKey}_350x600")
+                                                .memoryCachePolicy(CachePolicy.ENABLED)
+                                                .diskCachePolicy(CachePolicy.ENABLED)
+                                                .size(350, 600)
+                                                .precision(Precision.INEXACT)
+                                                .crossfade(false)
+                                                .build()
+                                        }
                                     }
                                     Box(
                                         modifier = Modifier
@@ -548,15 +674,14 @@ fun AppDetailScreen(
                                             .clickable { galleryOpenIndex = idx }
                                             .testTag("screenshot_thumb_$idx")
                                     ) {
-                                        AsyncImage(
-                                            model = ImageRequest.Builder(context)
-                                                .data(coilModel)
-                                                .crossfade(220)
-                                                .build(),
-                                            contentDescription = "لقطة شاشة ${idx + 1}",
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.fillMaxSize()
-                                        )
+                                        if (thumbRequest != null) {
+                                            AsyncImage(
+                                                model = thumbRequest,
+                                                contentDescription = "لقطة شاشة ${idx + 1}",
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -663,11 +788,16 @@ fun AppDetailScreen(
                     items(versions, key = { it.id }) { ver ->
                         val isLatest = ver.id == app.latestVersionId
                         val versionDownloadFraction = activeDownloadProgressMap[ver.id]
+                        val completedVersionApk = completedDownloadsByVersionId[ver.id]?.takeIf { dl ->
+                            dl.id in existingDownloadIds
+                        }
                         VersionHistoryCard(
                             version = ver,
                             isLatest = isLatest,
                             downloadFraction = versionDownloadFraction,
-                            onDownload = { onDownloadVersion(app, ver) }
+                            readyApk = completedVersionApk,
+                            onDownload = { onDownloadVersion(app, ver) },
+                            onInstallApk = { completedVersionApk?.let(onInstallApk) }
                         )
                     }
                 }
@@ -749,7 +879,9 @@ private fun VersionHistoryCard(
     version: AppVersion,
     isLatest: Boolean,
     downloadFraction: Float?,
-    onDownload: () -> Unit
+    readyApk: InAppDownloadItem?,
+    onDownload: () -> Unit,
+    onInstallApk: () -> Unit
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -830,15 +962,31 @@ private fun VersionHistoryCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                FilledTonalButton(
-                    onClick = onDownload,
-                    enabled = downloadFraction == null,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    modifier = Modifier.testTag("download_version_button_${version.id}")
-                ) {
-                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (downloadFraction != null) "${(downloadFraction * 100).toInt()}%" else "تحميل")
+                if (readyApk != null && downloadFraction == null) {
+                    Button(
+                        onClick = onInstallApk,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SuccessEmerald,
+                            contentColor = Color.White
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier.testTag("install_version_button_${version.id}")
+                    ) {
+                        Icon(Icons.Filled.InstallMobile, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("تثبيت", fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = onDownload,
+                        enabled = downloadFraction == null,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier.testTag("download_version_button_${version.id}")
+                    ) {
+                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (downloadFraction != null) "${(downloadFraction * 100).toInt()}%" else "تنزيل")
+                    }
                 }
             }
         }

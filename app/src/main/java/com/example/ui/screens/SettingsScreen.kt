@@ -83,9 +83,13 @@ fun SettingsScreen(
     canPublish: Boolean,
     downloadsCount: Int,
     activeDownloadCount: Int,
+    autoInstallEnabled: Boolean,
+    deleteApkAfterInstall: Boolean,
     snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onOpenDownloads: () -> Unit,
+    onToggleAutoInstall: (Boolean) -> Unit,
+    onToggleDeleteAfterInstall: (Boolean) -> Unit,
     onDownloadSelfUpdate: (AppUpdateReleaseInfo) -> Unit,
     onAuthMessage: (String) -> Unit
 ) {
@@ -386,7 +390,18 @@ fun SettingsScreen(
                     }
                 }
 
-                // 3. App Updates Section (collapsed by default)
+                // 3. Auto-Install after Download & Auto-Delete APK section
+                item(key = "settings_auto_install_section") {
+                    SettingsAutoInstallSection(
+                        autoInstallEnabled = autoInstallEnabled,
+                        deleteApkAfterInstall = deleteApkAfterInstall,
+                        onToggleAutoInstall = onToggleAutoInstall,
+                        onToggleDeleteAfterInstall = onToggleDeleteAfterInstall,
+                        onMessage = onAuthMessage
+                    )
+                }
+
+                // 4. App Updates Section (collapsed by default)
                 item(key = "settings_updates_section") {
                     SettingsUpdatesSection(
                         updateState = updateState,

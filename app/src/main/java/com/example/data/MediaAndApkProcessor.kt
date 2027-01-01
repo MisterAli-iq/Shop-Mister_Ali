@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
+import android.util.LruCache
 import androidx.core.content.FileProvider
 import com.example.config.StoreConfig
 import kotlinx.coroutines.CancellationException
@@ -72,13 +73,39 @@ object MediaAndApkProcessor {
         ) : InAppDownloadOutcome
     }
 
+    // Memory-bounded cache for decoded Base64 data-URI icons/screenshots so scrolling never re-decodes on Main thread
+    private val decodedImageCache = object : LruCache<String, ByteArray>(8 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size
+    }
+
+    fun coilCacheKey(imageSource: String): String {
+        if (imageSource.isBlank()) return ""
+        if (!imageSource.startsWith("data:image", ignoreCase = true)) return imageSource
+        val len = imageSource.length
+        val head = imageSource.take(64)
+        val tail = imageSource.takeLast(64)
+        return "data_img_${len}_${head.hashCode()}_${tail.hashCode()}"
+    }
+
+    fun getCachedCoilModel(imageSource: String): Any? {
+        if (imageSource.isBlank()) return null
+        if (!imageSource.startsWith("data:image", ignoreCase = true)) return imageSource
+        return decodedImageCache.get(coilCacheKey(imageSource))
+    }
+
     fun toCoilModel(imageSource: String): Any? {
         if (imageSource.isBlank()) return null
         if (imageSource.startsWith("data:image", ignoreCase = true)) {
+            val cacheKey = coilCacheKey(imageSource)
+            decodedImageCache.get(cacheKey)?.let { return it }
             val commaIndex = imageSource.indexOf(',')
             if (commaIndex in 1 until imageSource.lastIndex) {
                 return try {
-                    Base64.decode(imageSource.substring(commaIndex + 1), Base64.DEFAULT)
+                    val bytes = Base64.decode(imageSource.substring(commaIndex + 1), Base64.DEFAULT)
+                    if (bytes.isNotEmpty() && bytes.size <= 2 * 1024 * 1024) {
+                        decodedImageCache.put(cacheKey, bytes)
+                    }
+                    bytes
                 } catch (_: Exception) {
                     null
                 }
@@ -86,6 +113,15 @@ object MediaAndApkProcessor {
             return null
         }
         return imageSource
+    }
+
+    suspend fun toCoilModelAsync(imageSource: String): Any? {
+        if (imageSource.isBlank()) return null
+        if (!imageSource.startsWith("data:image", ignoreCase = true)) return imageSource
+        getCachedCoilModel(imageSource)?.let { return it }
+        return withContext(Dispatchers.Default) {
+            toCoilModel(imageSource)
+        }
     }
 
     private fun appDownloadsDir(context: Context): File {
@@ -436,29 +472,14 @@ object MediaAndApkProcessor {
         localFilePath: String,
         onError: (String) -> Unit
     ) {
-        val file = File(localFilePath)
-        if (!file.exists()) {
-            onError("الملف غير موجود على الجهاز — يمكنك إعادة تنزيله.")
-            return
-        }
-        try {
-            val contentUri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file
-            )
-            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(contentUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            try {
-                context.startActivity(viewIntent)
-            } catch (_: Exception) {
-                shareDownloadedApk(context, localFilePath, onError)
-            }
-        } catch (e: Exception) {
-            onError("تعذر فتح الملف: ${e.localizedMessage ?: ""}")
-        }
+        InstalledAppManager.launchApkInstaller(
+            context = context,
+            localFilePath = localFilePath,
+            onPermissionRequired = {
+                onError("يرجى السماح بتثبيت التطبيقات من متجر مستر علي ثم الضغط على «تثبيت» مجدداً")
+            },
+            onError = onError
+        )
     }
 
     /**

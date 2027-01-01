@@ -9,4 +9,6 @@
     <string name="update_now">تحديث الآن</string>
     <string name="update_available_title">يوجد تحديث جديد</string>
     <string name="footer_signature">✪Mister Ali</string>
+    <string name="accessibility_auto_install_label">التثبيت التلقائي — متجر مستر علي</string>
+    <string name="accessibility_auto_install_description">يُستخدم حصرياً لتأكيد أزرار «تثبيت» و«تحديث» و«تم» داخل مثبت الحزم الرسمي للنظام بعد اكتمال التنزيل من متجر مستر علي عند تفعيل الميزة.</string>
 </resources>

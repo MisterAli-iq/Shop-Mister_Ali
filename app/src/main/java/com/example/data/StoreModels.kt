@@ -92,6 +92,7 @@ enum class DownloadStatus {
 data class InAppDownloadItem(
     val id: String,
     val appId: String,
+    val packageName: String = "",
     val appName: String,
     val appIconUrl: String,
     val versionId: String,
@@ -133,7 +134,9 @@ data class UserStorePreferences(
     val downloadHistory: List<InAppDownloadItem> = emptyList(),
     val countedDownloadAppIds: Set<String> = emptySet(),
     val favoriteAppIds: Set<String> = emptySet(),
-    val notifiedFavoriteUpdateKeys: Set<String> = emptySet()
+    val notifiedFavoriteUpdateKeys: Set<String> = emptySet(),
+    val autoInstallEnabled: Boolean = false,
+    val deleteApkAfterInstall: Boolean = false
 )
 
 data class LiveUpdateCheckResult(

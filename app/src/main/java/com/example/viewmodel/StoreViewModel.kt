@@ -17,6 +17,8 @@ import com.example.data.DownloadStatus
 import com.example.data.FavoriteUpdateNotifier
 import com.example.data.GitHubRepoFetcher
 import com.example.data.InAppDownloadItem
+import com.example.data.InstalledAppInfo
+import com.example.data.InstalledAppManager
 import com.example.data.LiveUpdateCheckResult
 import com.example.data.LocalDownloadRecord
 import com.example.data.LocalStorePreferences
@@ -27,6 +29,10 @@ import com.example.data.StoreModerator
 import com.example.data.StoreRepository
 import com.example.data.UiState
 import com.example.data.UserStorePreferences
+import com.example.service.AutoInstallAccessibilityService
+import com.example.service.AutoInstallCoordinator
+import com.example.service.InAppInstallEvent
+import com.example.service.InAppPackageInstaller
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -34,6 +40,7 @@ import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
@@ -44,12 +51,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 private const val VM_TAG = "StoreViewModel"
 
@@ -445,6 +455,23 @@ class StoreViewModel(
     private val _liveUpdateCheckState = MutableStateFlow<UiState<LiveUpdateCheckResult>?>(null)
     val liveUpdateCheckState: StateFlow<UiState<LiveUpdateCheckResult>?> = _liveUpdateCheckState.asStateFlow()
 
+    // Live map of installed packages relevant to the store (keyed by packageName)
+    private val _installedAppsMap = MutableStateFlow<Map<String, InstalledAppInfo>>(emptyMap())
+    val installedAppsMap: StateFlow<Map<String, InstalledAppInfo>> = _installedAppsMap.asStateFlow()
+
+    // Live in-app PackageInstaller session progress sets
+    val installingAppIds: StateFlow<Set<String>> = InAppPackageInstaller.installingAppIds
+    val installingDownloadIds: StateFlow<Set<String>> = InAppPackageInstaller.installingDownloadIds
+
+    // Computed off the Main thread (Dispatchers.IO) so Compose scrolling NEVER calls File.exists()
+    private val _existingDownloadIds = MutableStateFlow<Set<String>>(emptySet())
+    val existingDownloadIds: StateFlow<Set<String>> = _existingDownloadIds.asStateFlow()
+
+    private val _completedExistingApkByAppId = MutableStateFlow<Map<String, InAppDownloadItem>>(emptyMap())
+    val completedExistingApkByAppId: StateFlow<Map<String, InAppDownloadItem>> = _completedExistingApkByAppId.asStateFlow()
+
+    private var installEventsJob: Job? = null
+
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
@@ -467,6 +494,252 @@ class StoreViewModel(
     fun selectApp(appId: String?) {
         _selectedAppId.value = appId
         _liveUpdateCheckState.value = null
+    }
+
+    // --- INSTALLED APPS, AUTO-INSTALL & POST-INSTALL CLEANUP ---
+
+    fun setAutoInstallEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            localPrefs.setAutoInstallEnabled(enabled)
+        }
+    }
+
+    fun setDeleteApkAfterInstall(enabled: Boolean) {
+        viewModelScope.launch {
+            localPrefs.setDeleteApkAfterInstall(enabled)
+        }
+    }
+
+    fun observeInstallEvents(context: Context) {
+        if (installEventsJob?.isActive == true) return
+        val appContext = context.applicationContext
+        installEventsJob = viewModelScope.launch {
+            InAppPackageInstaller.events.collect { event ->
+                when (event) {
+                    is InAppInstallEvent.Succeeded -> {
+                        val pkg = event.packageName.trim()
+                        if (pkg.isNotBlank()) {
+                            onPackageEvent(appContext, pkg, isAddedOrReplaced = true)
+                        } else {
+                            refreshInstalledApps(appContext)
+                        }
+                        val label = event.appName.ifBlank { "التطبيق" }
+                        _snackbarMessage.value = "تم تثبيت «$label» بنجاح ✓"
+                    }
+                    is InAppInstallEvent.Failed -> {
+                        if (!event.isUserCancelled) {
+                            _snackbarMessage.value = event.message
+                        } else {
+                            _snackbarMessage.value = event.message
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshLocalApkAvailability(history: List<InAppDownloadItem> = userPreferences.value.downloadHistory) {
+        viewModelScope.launch {
+            val (existingIds, byAppId) = withContext(Dispatchers.IO) {
+                val ids = HashSet<String>()
+                val latestByApp = LinkedHashMap<String, InAppDownloadItem>()
+                val completed = history
+                    .filter { it.status == DownloadStatus.COMPLETED && it.localFilePath.isNotBlank() }
+                    .sortedBy { it.updatedAtMillis }
+                for (item in completed) {
+                    if (File(item.localFilePath).exists()) {
+                        ids.add(item.id)
+                        latestByApp[item.appId] = item
+                    }
+                }
+                ids to latestByApp
+            }
+            _existingDownloadIds.value = existingIds
+            _completedExistingApkByAppId.value = byAppId
+        }
+    }
+
+    fun refreshInstalledApps(context: Context) {
+        val appContext = context.applicationContext
+        val apps = (appsState.value as? UiState.Success)?.data.orEmpty()
+        val history = userPreferences.value.downloadHistory
+        val deleteAfterInstall = userPreferences.value.deleteApkAfterInstall
+
+        viewModelScope.launch {
+            val scanResult = withContext(Dispatchers.IO) {
+                val pkgSet = linkedSetOf<String>()
+                pkgSet.add(appContext.packageName)
+                apps.forEach { app ->
+                    if (app.packageName.isNotBlank()) pkgSet.add(app.packageName.trim())
+                }
+                history.forEach { dl ->
+                    if (dl.packageName.isNotBlank()) {
+                        pkgSet.add(dl.packageName.trim())
+                    } else if (dl.status == DownloadStatus.COMPLETED && dl.localFilePath.isNotBlank()) {
+                        val resolved = InstalledAppManager.resolvePackageNameFromApk(appContext, dl.localFilePath)
+                        if (!resolved.isNullOrBlank()) pkgSet.add(resolved)
+                    }
+                }
+                val map = LinkedHashMap<String, InstalledAppInfo>()
+                for (pkg in pkgSet) {
+                    val info = InstalledAppManager.getInstalledAppInfo(appContext, pkg)
+                    if (info != null) {
+                        map[pkg] = info
+                    }
+                }
+                map
+            }
+            _installedAppsMap.value = scanResult
+            refreshLocalApkAvailability(history)
+
+            if (deleteAfterInstall) {
+                cleanupInstalledApksIfNeeded(appContext, scanResult, onlyPackage = null)
+            }
+        }
+    }
+
+    fun onPackageEvent(context: Context, packageName: String, isAddedOrReplaced: Boolean) {
+        val pkg = packageName.trim()
+        if (pkg.isBlank()) return
+        val appContext = context.applicationContext
+
+        viewModelScope.launch {
+            val updatedInfo = withContext(Dispatchers.IO) {
+                InstalledAppManager.getInstalledAppInfo(appContext, pkg)
+            }
+            _installedAppsMap.update { current ->
+                if (updatedInfo != null) current + (pkg to updatedInfo) else current - pkg
+            }
+
+            if (isAddedOrReplaced && updatedInfo != null) {
+                AutoInstallCoordinator.disarm()
+                val latestPrefs = runCatching { localPrefs.preferencesFlow.first() }.getOrDefault(userPreferences.value)
+                if (latestPrefs.deleteApkAfterInstall) {
+                    cleanupInstalledApksIfNeeded(
+                        appContext = appContext,
+                        installedMap = _installedAppsMap.value,
+                        onlyPackage = pkg
+                    )
+                }
+            }
+            checkAndNotifyFavoriteUpdates(appContext)
+        }
+    }
+
+    private suspend fun cleanupInstalledApksIfNeeded(
+        appContext: Context,
+        installedMap: Map<String, InstalledAppInfo>,
+        onlyPackage: String?
+    ) {
+        val deletedFromTracker = mutableSetOf<String>()
+        if (onlyPackage != null) {
+            withContext(Dispatchers.IO) {
+                deletedFromTracker.addAll(AutoInstallCoordinator.consumeAndDeleteTrackedApks(onlyPackage))
+            }
+        } else {
+            withContext(Dispatchers.IO) {
+                installedMap.keys.forEach { pkg ->
+                    deletedFromTracker.addAll(AutoInstallCoordinator.consumeAndDeleteTrackedApks(pkg))
+                }
+            }
+        }
+
+        val appsById = (appsState.value as? UiState.Success)?.data?.associateBy { it.id }.orEmpty()
+        val latestPrefs = runCatching { localPrefs.preferencesFlow.first() }.getOrDefault(userPreferences.value)
+        val history = latestPrefs.downloadHistory
+        var anyDeleted = deletedFromTracker.isNotEmpty()
+
+        for (item in history) {
+            if (item.status != DownloadStatus.COMPLETED) continue
+            if (item.localFilePath.isBlank()) continue
+
+            val resolvedPkg = item.packageName.ifBlank {
+                appsById[item.appId]?.packageName.orEmpty().ifBlank {
+                    withContext(Dispatchers.IO) {
+                        InstalledAppManager.resolvePackageNameFromApk(appContext, item.localFilePath).orEmpty()
+                    }
+                }
+            }
+            if (resolvedPkg.isBlank()) continue
+            if (onlyPackage != null && !resolvedPkg.equals(onlyPackage, ignoreCase = true)) continue
+
+            val installed = installedMap[resolvedPkg] ?: continue
+            val isApkStillNewer = InstalledAppManager.isUpdateAvailable(
+                installedVersionName = installed.versionName,
+                installedVersionCode = installed.versionCode,
+                remoteVersionName = item.versionName,
+                remoteVersionCode = item.versionCode
+            )
+            if (isApkStillNewer) continue
+
+            val deletedNow = withContext(Dispatchers.IO) {
+                val f = File(item.localFilePath)
+                if (f.exists()) f.delete() else item.localFilePath in deletedFromTracker
+            }
+            if (deletedNow || item.localFilePath in deletedFromTracker) {
+                anyDeleted = true
+                localPrefs.upsertDownloadHistoryItem(
+                    item.copy(
+                        packageName = resolvedPkg,
+                        localFilePath = "",
+                        savedToPublicDownloads = false,
+                        updatedAtMillis = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+
+        if (anyDeleted) {
+            refreshLocalApkAvailability()
+            if (onlyPackage != null) {
+                _snackbarMessage.value = "تم تثبيت التطبيق وحذف ملف APK تلقائياً ✓"
+            }
+        }
+    }
+
+    fun installDownloadedApk(
+        context: Context,
+        localFilePath: String,
+        packageName: String = "",
+        appId: String = "",
+        downloadId: String = "",
+        appName: String = ""
+    ) {
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            val latestPrefs = runCatching { localPrefs.preferencesFlow.first() }.getOrDefault(userPreferences.value)
+            InAppPackageInstaller.installApk(
+                context = appContext,
+                localFilePath = localFilePath,
+                appId = appId,
+                downloadId = downloadId,
+                appName = appName,
+                expectedPackageName = packageName,
+                armAutoInstall = latestPrefs.autoInstallEnabled,
+                onPermissionRequired = {
+                    _snackbarMessage.value = "يرجى السماح بتثبيت التطبيقات من متجر مستر علي ثم الضغط على «تثبيت» مجدداً"
+                },
+                onError = { err ->
+                    _snackbarMessage.value = err
+                }
+            )
+        }
+    }
+
+    fun openInstalledApp(context: Context, packageName: String) {
+        InstalledAppManager.openInstalledApp(
+            context = context,
+            packageName = packageName,
+            onError = { err -> _snackbarMessage.value = err }
+        )
+    }
+
+    fun uninstallApp(context: Context, packageName: String) {
+        InstalledAppManager.requestUninstallApp(
+            context = context,
+            packageName = packageName,
+            onError = { err -> _snackbarMessage.value = err }
+        )
     }
 
     // --- FAVORITES & UPDATE NOTIFICATIONS ---
@@ -846,6 +1119,7 @@ class StoreViewModel(
             appId = "store_self_update",
             appName = StoreConfig.STORE_NAME_AR,
             appIconUrl = "",
+            packageName = BuildConfig.APPLICATION_ID,
             versionId = safeVersionId,
             versionName = cleanVersion,
             versionCode = GitHubRepoFetcher.deriveMonotonicVersionCode(cleanVersion),
@@ -872,6 +1146,7 @@ class StoreViewModel(
             appId = app.id,
             appName = app.name,
             appIconUrl = app.iconUrl,
+            packageName = app.packageName,
             versionId = versionId.ifBlank { "latest" },
             versionName = versionName,
             versionCode = versionCode,
@@ -888,6 +1163,7 @@ class StoreViewModel(
             appId = item.appId,
             appName = item.appName,
             appIconUrl = item.appIconUrl,
+            packageName = item.packageName,
             versionId = item.versionId,
             versionName = item.versionName,
             versionCode = item.versionCode,
@@ -917,17 +1193,25 @@ class StoreViewModel(
     fun deleteDownloadItem(item: InAppDownloadItem) {
         activeJobs.remove(item.id)?.cancel()
         _activeDownloads.update { it - item.id }
-        MediaAndApkProcessor.deleteDownloadedFile(item.localFilePath)
+        _existingDownloadIds.update { it - item.id }
         viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                MediaAndApkProcessor.deleteDownloadedFile(item.localFilePath)
+            }
             localPrefs.removeDownloadHistoryItem(item.id)
+            refreshLocalApkAvailability()
         }
         _snackbarMessage.value = "تم حذف ${item.fileName} من التنزيلات"
     }
 
     fun clearDownloadHistory() {
         val currentHistory = userPreferences.value.downloadHistory
-        currentHistory.forEach { MediaAndApkProcessor.deleteDownloadedFile(it.localFilePath) }
+        _existingDownloadIds.value = emptySet()
+        _completedExistingApkByAppId.value = emptyMap()
         viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                currentHistory.forEach { MediaAndApkProcessor.deleteDownloadedFile(it.localFilePath) }
+            }
             localPrefs.clearCompletedHistory()
         }
         _snackbarMessage.value = "تم مسح سجل التنزيلات"
@@ -938,6 +1222,7 @@ class StoreViewModel(
         appId: String,
         appName: String,
         appIconUrl: String,
+        packageName: String,
         versionId: String,
         versionName: String,
         versionCode: Long,
@@ -959,6 +1244,7 @@ class StoreViewModel(
             appId = appId,
             appName = appName,
             appIconUrl = appIconUrl,
+            packageName = packageName.trim(),
             versionId = versionId,
             versionName = versionName,
             versionCode = versionCode,
@@ -975,6 +1261,7 @@ class StoreViewModel(
         _snackbarMessage.value = "بدأ تنزيل $appName داخل التطبيق — تابع التقدم من زر التنزيلات بالأعلى"
 
         val job = viewModelScope.launch {
+            var lastUiProgressEmitMs = 0L
             try {
                 val outcome = if (storageType == "chunks") {
                     MediaAndApkProcessor.saveChunkedApkInApp(
@@ -986,13 +1273,16 @@ class StoreViewModel(
                             versionId = versionId,
                             outputStream = outStream,
                             onProgress = { frac ->
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiProgressEmitMs < 160L && frac < 0.99f) return@streamChunkedApkToOutput
+                                lastUiProgressEmitMs = now
                                 val estBytes = if (expectedSizeBytes > 0L) (expectedSizeBytes * frac).toLong() else 0L
                                 _activeDownloads.update { map ->
                                     val cur = map[downloadId] ?: return@update map
                                     map + (downloadId to cur.copy(
                                         progress = frac.coerceIn(0.02f, 0.99f),
                                         downloadedBytes = estBytes,
-                                        updatedAtMillis = System.currentTimeMillis()
+                                        updatedAtMillis = now
                                     ))
                                 }
                             }
@@ -1005,13 +1295,16 @@ class StoreViewModel(
                         suggestedFileName = initialItem.fileName,
                         knownSizeBytes = expectedSizeBytes,
                         onProgress = { downloadedBytes, totalBytes, frac ->
+                            val now = System.currentTimeMillis()
+                            if (now - lastUiProgressEmitMs < 160L && frac < 0.99f) return@downloadApkInApp
+                            lastUiProgressEmitMs = now
                             _activeDownloads.update { map ->
                                 val cur = map[downloadId] ?: return@update map
                                 map + (downloadId to cur.copy(
                                     downloadedBytes = downloadedBytes,
                                     totalBytes = if (totalBytes > 0L) totalBytes else cur.totalBytes,
                                     progress = frac,
-                                    updatedAtMillis = System.currentTimeMillis()
+                                    updatedAtMillis = now
                                 ))
                             }
                         }
@@ -1023,7 +1316,13 @@ class StoreViewModel(
 
                 when (outcome) {
                     is MediaAndApkProcessor.InAppDownloadOutcome.Success -> {
+                        val resolvedPkg = packageName.trim().ifBlank {
+                            withContext(Dispatchers.IO) {
+                                InstalledAppManager.resolvePackageNameFromApk(appContext, outcome.localFilePath).orEmpty()
+                            }
+                        }
                         val doneItem = initialItem.copy(
+                            packageName = resolvedPkg,
                             fileName = outcome.fileName,
                             localFilePath = outcome.localFilePath,
                             savedToPublicDownloads = outcome.savedToPublicDownloads,
@@ -1036,9 +1335,15 @@ class StoreViewModel(
                         )
                         localPrefs.upsertDownloadHistoryItem(doneItem)
                         localPrefs.recordDownload(appId, versionName, versionCode)
+                        _existingDownloadIds.update { it + doneItem.id }
+                        _completedExistingApkByAppId.update { it + (appId to doneItem) }
+                        if (resolvedPkg.isNotBlank()) {
+                            AutoInstallCoordinator.trackDownloadedApkForPackage(resolvedPkg, outcome.localFilePath)
+                        }
 
                         // Strictly 1 counted download per unique device per app (local + server-side transaction)
-                        if (appId != "store_self_update" && appId !in userPreferences.value.countedDownloadAppIds) {
+                        val freshPrefs = runCatching { localPrefs.preferencesFlow.first() }.getOrDefault(userPreferences.value)
+                        if (appId != "store_self_update" && appId !in freshPrefs.countedDownloadAppIds) {
                             val deviceHash = localPrefs.getStableDeviceDownloadHash()
                             val safeVersionIdForCount = if (versionId.startsWith("gh_")) "latest" else versionId
                             val countResult = repository.recordUniqueDeviceDownload(
@@ -1051,7 +1356,24 @@ class StoreViewModel(
                             }
                         }
 
-                        _snackbarMessage.value = "اكتمل تنزيل $appName ✓ افتحه من قائمة التنزيلات"
+                        if (freshPrefs.autoInstallEnabled) {
+                            _snackbarMessage.value = "اكتمل تنزيل $appName — جاري التثبيت التلقائي داخل المتجر..."
+                            InAppPackageInstaller.installApk(
+                                context = appContext,
+                                localFilePath = outcome.localFilePath,
+                                appId = appId,
+                                downloadId = downloadId,
+                                appName = appName,
+                                expectedPackageName = resolvedPkg,
+                                armAutoInstall = true,
+                                onPermissionRequired = {
+                                    _snackbarMessage.value = "يرجى السماح بتثبيت التطبيقات من متجر مستر علي ليعمل التثبيت التلقائي"
+                                },
+                                onError = { err -> _snackbarMessage.value = err }
+                            )
+                        } else {
+                            _snackbarMessage.value = "اكتمل تنزيل $appName ✓ اضغط على «تثبيت» لتثبيته من داخل المتجر"
+                        }
                     }
 
                     is MediaAndApkProcessor.InAppDownloadOutcome.Failure -> {

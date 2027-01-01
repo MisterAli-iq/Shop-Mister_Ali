@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -34,11 +35,12 @@ import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.InstallMobile
-import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -69,25 +71,33 @@ import androidx.compose.ui.unit.dp
 import com.example.config.StoreConfig
 import com.example.data.DownloadStatus
 import com.example.data.InAppDownloadItem
+import com.example.data.InstalledAppInfo
+import com.example.data.InstalledAppManager
 import com.example.data.MediaAndApkProcessor
+import com.example.data.StoreApp
 import com.example.ui.components.StoreAppIconImage
 import com.example.ui.components.StoreFooterBanner
-import com.example.ui.components.openUrlInBrowser
 import com.example.ui.theme.ErrorContainerLight
 import com.example.ui.theme.ErrorCrimson
 import com.example.ui.theme.SuccessContainer
 import com.example.ui.theme.SuccessEmerald
 import com.example.ui.theme.WarningAmber
 import com.example.ui.theme.WarningContainer
-import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DownloadsScreen(
     downloads: List<InAppDownloadItem>,
+    appsById: Map<String, StoreApp>,
+    installedAppsMap: Map<String, InstalledAppInfo>,
+    installingDownloadIds: Set<String>,
+    existingDownloadIds: Set<String>,
     snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onOpenApp: (String) -> Unit,
+    onInstallApk: (InAppDownloadItem, String) -> Unit,
+    onOpenInstalledApp: (String) -> Unit,
+    onUpdateApp: (StoreApp) -> Unit,
     onCancelDownload: (String) -> Unit,
     onRetryDownload: (InAppDownloadItem) -> Unit,
     onDeleteItem: (InAppDownloadItem) -> Unit,
@@ -170,30 +180,30 @@ fun DownloadsScreen(
                     }
 
                     items(downloads, key = { it.id }) { item ->
+                        val storeApp = appsById[item.appId]
+                        val resolvedPkg = item.packageName.ifBlank { storeApp?.packageName.orEmpty() }
+                        val installedInfo = resolvedPkg.takeIf { it.isNotBlank() }?.let { installedAppsMap[it] }
                         InAppDownloadCard(
                             item = item,
+                            storeApp = storeApp,
+                            installedInfo = installedInfo,
+                            isInstalling = item.id in installingDownloadIds,
+                            fileExists = item.id in existingDownloadIds,
                             onOpenApp = { onOpenApp(item.appId) },
                             onCancel = { onCancelDownload(item.id) },
                             onRetry = { onRetryDownload(item) },
-                            onOpenApk = {
-                                MediaAndApkProcessor.openDownloadedApk(
-                                    context = context,
-                                    localFilePath = item.localFilePath,
-                                    onError = onMessage
-                                )
+                            onInstallApk = { onInstallApk(item, resolvedPkg) },
+                            onOpenInstalledApp = {
+                                installedInfo?.let { onOpenInstalledApp(it.packageName) }
+                            },
+                            onUpdateApp = {
+                                storeApp?.let(onUpdateApp)
                             },
                             onShareApk = {
                                 MediaAndApkProcessor.shareDownloadedApk(
                                     context = context,
                                     localFilePath = item.localFilePath,
                                     onError = onMessage
-                                )
-                            },
-                            onOpenExternalUrl = {
-                                openUrlInBrowser(
-                                    context,
-                                    MediaAndApkProcessor.normalizeDownloadUrl(item.sourceUrl),
-                                    onMessage
                                 )
                             },
                             onDelete = { onDeleteItem(item) }
@@ -275,17 +285,31 @@ private fun DownloadsSummaryBanner(
 @Composable
 private fun InAppDownloadCard(
     item: InAppDownloadItem,
+    storeApp: StoreApp?,
+    installedInfo: InstalledAppInfo?,
+    isInstalling: Boolean,
+    fileExists: Boolean,
     onOpenApp: () -> Unit,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
-    onOpenApk: () -> Unit,
+    onInstallApk: () -> Unit,
+    onOpenInstalledApp: () -> Unit,
+    onUpdateApp: () -> Unit,
     onShareApk: () -> Unit,
-    onOpenExternalUrl: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val fileExists = remember(item.localFilePath, item.status, item.updatedAtMillis) {
-        item.localFilePath.isNotBlank() && File(item.localFilePath).exists()
-    }
+    val apkNewerThanInstalled = installedInfo == null || InstalledAppManager.isUpdateAvailable(
+        installedVersionName = installedInfo.versionName,
+        installedVersionCode = installedInfo.versionCode,
+        remoteVersionName = item.versionName,
+        remoteVersionCode = item.versionCode
+    )
+    val hasStoreUpdate = installedInfo != null && storeApp != null && InstalledAppManager.isUpdateAvailable(
+        installedVersionName = installedInfo.versionName,
+        installedVersionCode = installedInfo.versionCode,
+        remoteVersionName = storeApp.latestVersionName,
+        remoteVersionCode = storeApp.latestVersionCode
+    )
 
     val (statusLabel, statusBg, statusFg, statusIcon) = when (item.status) {
         DownloadStatus.DOWNLOADING -> QuadStatus(
@@ -294,12 +318,32 @@ private fun InAppDownloadCard(
             fg = MaterialTheme.colorScheme.primary,
             icon = Icons.Filled.Download
         )
-        DownloadStatus.COMPLETED -> QuadStatus(
-            label = "مكتمل",
-            bg = SuccessContainer,
-            fg = SuccessEmerald,
-            icon = Icons.Filled.CheckCircle
-        )
+        DownloadStatus.COMPLETED -> when {
+            fileExists && apkNewerThanInstalled -> QuadStatus(
+                label = "جاهز للتثبيت",
+                bg = SuccessContainer,
+                fg = SuccessEmerald,
+                icon = Icons.Filled.InstallMobile
+            )
+            hasStoreUpdate -> QuadStatus(
+                label = "تحديث متوفر",
+                bg = WarningContainer,
+                fg = Color(0xFF92400E),
+                icon = Icons.Filled.SystemUpdate
+            )
+            installedInfo != null -> QuadStatus(
+                label = "مثبّت",
+                bg = SuccessContainer,
+                fg = SuccessEmerald,
+                icon = Icons.Filled.CheckCircle
+            )
+            else -> QuadStatus(
+                label = "مكتمل",
+                bg = SuccessContainer,
+                fg = SuccessEmerald,
+                icon = Icons.Filled.CheckCircle
+            )
+        }
         DownloadStatus.FAILED -> QuadStatus(
             label = "فشل التنزيل",
             bg = ErrorContainerLight,
@@ -445,10 +489,11 @@ private fun InAppDownloadCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         val sizeText = StoreConfig.formatFileSize(item.totalBytes.takeIf { it > 0L } ?: item.downloadedBytes)
-                        val locationText = if (item.savedToPublicDownloads) {
-                            "محفوظ في مجلد التنزيلات"
-                        } else {
-                            "محفوظ داخل التطبيق"
+                        val locationText = when {
+                            !fileExists && installedInfo != null -> "تم تثبيت التطبيق وحذف ملف APK"
+                            item.savedToPublicDownloads -> "محفوظ في مجلد التنزيلات"
+                            fileExists -> "محفوظ داخل التطبيق"
+                            else -> "الملف غير موجود على الجهاز"
                         }
                         Text(
                             text = "$sizeText  •  $locationText",
@@ -462,47 +507,136 @@ private fun InAppDownloadCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (fileExists) {
-                            Button(
-                                onClick = onOpenApk,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("open_download_${item.id}")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.InstallMobile,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("فتح / تثبيت", fontWeight = FontWeight.Bold)
+                        when {
+                            isInstalling -> {
+                                Button(
+                                    onClick = {},
+                                    enabled = false,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = SuccessEmerald,
+                                        contentColor = Color.White,
+                                        disabledContainerColor = SuccessEmerald.copy(alpha = 0.75f),
+                                        disabledContentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("install_download_${item.id}")
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color.White
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("جاري التثبيت...", fontWeight = FontWeight.Bold)
+                                }
                             }
-                            IconButton(
-                                onClick = onShareApk,
-                                modifier = Modifier.testTag("share_download_${item.id}")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Share,
-                                    contentDescription = "مشاركة الملف",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
+
+                            fileExists && apkNewerThanInstalled -> {
+                                Button(
+                                    onClick = onInstallApk,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = SuccessEmerald,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("install_download_${item.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.InstallMobile,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("تثبيت", fontWeight = FontWeight.Bold)
+                                }
+                                IconButton(
+                                    onClick = onShareApk,
+                                    modifier = Modifier.testTag("share_download_${item.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Share,
+                                        contentDescription = "مشاركة الملف",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                             }
-                        } else {
-                            FilledTonalButton(
-                                onClick = onRetry,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("redownload_${item.id}")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Refresh,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("إعادة التنزيل")
+
+                            hasStoreUpdate && storeApp != null -> {
+                                Button(
+                                    onClick = onUpdateApp,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = WarningAmber,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("update_download_${item.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.SystemUpdate,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("تحديث", fontWeight = FontWeight.Bold)
+                                }
+                            }
+
+                            installedInfo != null -> {
+                                Button(
+                                    onClick = onOpenInstalledApp,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = SuccessEmerald,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("open_installed_download_${item.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("فتح", fontWeight = FontWeight.Bold)
+                                }
+                                if (fileExists) {
+                                    IconButton(
+                                        onClick = onShareApk,
+                                        modifier = Modifier.testTag("share_download_${item.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Share,
+                                            contentDescription = "مشاركة الملف",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            }
+
+                            else -> {
+                                FilledTonalButton(
+                                    onClick = onRetry,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("redownload_${item.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("إعادة التنزيل")
+                                }
                             }
                         }
                         IconButton(
@@ -550,19 +684,6 @@ private fun InAppDownloadCard(
                             Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("إعادة المحاولة")
-                        }
-
-                        if (item.storageType == "url" && item.sourceUrl.isNotBlank()) {
-                            IconButton(
-                                onClick = onOpenExternalUrl,
-                                modifier = Modifier.testTag("external_download_${item.id}")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.OpenInBrowser,
-                                    contentDescription = "فتح الرابط بالمتصفح",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
                         }
 
                         IconButton(

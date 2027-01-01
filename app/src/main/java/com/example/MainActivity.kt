@@ -1,9 +1,13 @@
 package com.example
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Bundle
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -37,6 +41,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,7 +54,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -57,6 +65,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.config.StoreConfig
 import com.example.data.AppUpdateManager
 import com.example.data.DeveloperAuthManager
+import com.example.data.DownloadStatus
 import com.example.data.FavoriteUpdateNotifier
 import com.example.data.LocalStorePreferences
 import com.example.data.StoreApp
@@ -177,8 +186,11 @@ private fun StoreShell(
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val userPrefs by viewModel.userPreferences.collectAsStateWithLifecycle()
     val favoritesOnly by viewModel.favoritesOnly.collectAsStateWithLifecycle()
-    val appsWithUpdates by viewModel.appsWithAvailableUpdates.collectAsStateWithLifecycle()
-    val storeSelfUpdateApp by viewModel.storeSelfUpdateApp.collectAsStateWithLifecycle()
+    val installedAppsMap by viewModel.installedAppsMap.collectAsStateWithLifecycle()
+    val installingAppIds by viewModel.installingAppIds.collectAsStateWithLifecycle()
+    val installingDownloadIds by viewModel.installingDownloadIds.collectAsStateWithLifecycle()
+    val existingDownloadIds by viewModel.existingDownloadIds.collectAsStateWithLifecycle()
+    val completedApkByAppId by viewModel.completedExistingApkByAppId.collectAsStateWithLifecycle()
     val selectedApp by viewModel.selectedApp.collectAsStateWithLifecycle()
     val selectedAppVersions by viewModel.selectedAppVersions.collectAsStateWithLifecycle()
     val selectedAppScreenshots by viewModel.selectedAppScreenshots.collectAsStateWithLifecycle()
@@ -187,6 +199,7 @@ private fun StoreShell(
     val activeDownloadCount by viewModel.activeDownloadCount.collectAsStateWithLifecycle()
     val liveUpdateCheckState by viewModel.liveUpdateCheckState.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val isPrimaryOwner by viewModel.isPrimaryOwner.collectAsStateWithLifecycle()
@@ -226,8 +239,9 @@ private fun StoreShell(
         }
     }
 
-    // Silent Google Sign-In + quiet throttled GitHub Releases auto-check on startup
+    // Silent Google Sign-In, quiet GitHub Releases check, and in-app PackageInstaller result listener
     LaunchedEffect(Unit) {
+        viewModel.observeInstallEvents(context)
         DeveloperAuthManager.attemptSilentGoogleSignIn(
             context = context,
             credentialManager = credentialManager,
@@ -236,15 +250,53 @@ private fun StoreShell(
         AppUpdateManager.checkSilentlyIfDue(context)
     }
 
-    // Automatically sync GitHub Releases for repo-linked apps & notify favorited installed updates
-    LaunchedEffect(allAppsState) {
+    // Listen for live app installs, updates, and uninstalls so buttons update immediately & auto-delete works
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val pkg = intent.data?.schemeSpecificPart?.takeIf { it.isNotBlank() } ?: return
+                val isAddedOrReplaced = action == Intent.ACTION_PACKAGE_ADDED || action == Intent.ACTION_PACKAGE_REPLACED
+                viewModel.onPackageEvent(context, pkg, isAddedOrReplaced)
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addDataScheme("package")
+        }
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        onDispose {
+            runCatching { context.unregisterReceiver(receiver) }
+        }
+    }
+
+    // Refresh installed apps whenever returning to the store (e.g. after install/uninstall)
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshInstalledApps(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Refresh installed packages & sync GitHub Releases ONLY when app list or saved history changes (never on download progress ticks)
+    LaunchedEffect(allAppsState, userPrefs.downloadHistory.size) {
+        viewModel.refreshInstalledApps(context)
         if (allAppsState is UiState.Success) {
             viewModel.syncGitHubLinkedApps(context)
         }
     }
 
-    LaunchedEffect(allAppsState, userPrefs.favoriteAppIds, userPrefs.downloadedVersions) {
+    LaunchedEffect(allAppsState, userPrefs.favoriteAppIds, installedAppsMap) {
         viewModel.checkAndNotifyFavoriteUpdates(context)
+    }
+
+    val appsById = remember(allAppsState) {
+        (allAppsState as? UiState.Success)?.data?.associateBy { it.id }.orEmpty()
     }
 
     LaunchedEffect(pendingDeepLinkAppId) {
@@ -390,9 +442,13 @@ private fun StoreShell(
                 canPublish = canPublish,
                 downloadsCount = allDownloads.size,
                 activeDownloadCount = activeDownloadCount,
+                autoInstallEnabled = userPrefs.autoInstallEnabled,
+                deleteApkAfterInstall = userPrefs.deleteApkAfterInstall,
                 snackbarHostState = snackbarHostState,
                 onBack = { currentRoute = StoreRoute.Storefront },
                 onOpenDownloads = { currentRoute = StoreRoute.Downloads },
+                onToggleAutoInstall = { enabled -> viewModel.setAutoInstallEnabled(enabled) },
+                onToggleDeleteAfterInstall = { enabled -> viewModel.setDeleteApkAfterInstall(enabled) },
                 onDownloadSelfUpdate = { release ->
                     viewModel.downloadSelfUpdateInApp(context, release)
                     currentRoute = StoreRoute.Downloads
@@ -404,9 +460,25 @@ private fun StoreShell(
         is StoreRoute.Downloads -> {
             DownloadsScreen(
                 downloads = allDownloads,
+                appsById = appsById,
+                installedAppsMap = installedAppsMap,
+                installingDownloadIds = installingDownloadIds,
+                existingDownloadIds = existingDownloadIds,
                 snackbarHostState = snackbarHostState,
                 onBack = { currentRoute = StoreRoute.Storefront },
                 onOpenApp = { appId -> navigateToAppDetail(appId) },
+                onInstallApk = { item, pkg ->
+                    viewModel.installDownloadedApk(
+                        context = context,
+                        localFilePath = item.localFilePath,
+                        packageName = pkg,
+                        appId = item.appId,
+                        downloadId = item.id,
+                        appName = item.appName
+                    )
+                },
+                onOpenInstalledApp = { pkg -> viewModel.openInstalledApp(context, pkg) },
+                onUpdateApp = downloadLatestOf,
                 onCancelDownload = { downloadId -> viewModel.cancelDownload(downloadId) },
                 onRetryDownload = { item -> viewModel.retryDownload(context, item) },
                 onDeleteItem = { item -> viewModel.deleteDownloadItem(item) },
@@ -417,13 +489,26 @@ private fun StoreShell(
 
         is StoreRoute.AppDetail -> {
             val detailApp = selectedApp?.takeIf { it.id == route.appId }
-                ?: (allAppsState as? UiState.Success)?.data?.firstOrNull { it.id == route.appId }
+                ?: appsById[route.appId]
+            val readyApkForDetail = completedApkByAppId[route.appId]
+            val detailPkg = detailApp?.packageName?.trim().orEmpty()
+                .ifBlank { readyApkForDetail?.packageName.orEmpty() }
+            val installedDetailInfo = detailPkg.takeIf { it.isNotBlank() }?.let { installedAppsMap[it] }
+            val completedDownloadsForAppByVersion = remember(userPrefs.downloadHistory, route.appId) {
+                userPrefs.downloadHistory
+                    .filter { it.appId == route.appId && it.status == DownloadStatus.COMPLETED && it.localFilePath.isNotBlank() }
+                    .associateBy { it.versionId }
+            }
             AppDetailScreen(
                 app = detailApp,
                 versions = selectedAppVersions,
                 screenshots = selectedAppScreenshots,
                 isFavorite = route.appId in userPrefs.favoriteAppIds,
-                localDownloadRecord = userPrefs.downloadedVersions[route.appId],
+                installedAppInfo = installedDetailInfo,
+                readyToInstallDownload = readyApkForDetail,
+                isInstalling = route.appId in installingAppIds,
+                existingDownloadIds = existingDownloadIds,
+                completedDownloadsByVersionId = completedDownloadsForAppByVersion,
                 databaseId = viewModel.databaseIdValue,
                 activeDownloadProgressMap = activeProgressByVersionId,
                 activeDownloadCount = activeDownloadCount,
@@ -448,6 +533,19 @@ private fun StoreShell(
                         apkUrl = ver.apkUrl,
                         fileName = ver.fileName,
                         expectedSizeBytes = ver.fileSizeBytes
+                    )
+                },
+                onOpenInstalledApp = { pkg -> viewModel.openInstalledApp(context, pkg) },
+                onUninstallApp = { pkg -> viewModel.uninstallApp(context, pkg) },
+                onInstallApk = { item ->
+                    val pkg = item.packageName.ifBlank { detailPkg }
+                    viewModel.installDownloadedApk(
+                        context = context,
+                        localFilePath = item.localFilePath,
+                        packageName = pkg,
+                        appId = item.appId,
+                        downloadId = item.id,
+                        appName = item.appName
                     )
                 },
                 onTestUpdateCheckEndpoint = { app -> viewModel.testLiveUpdateEndpoint(app) },
@@ -576,9 +674,9 @@ private fun StoreShell(
                     selectedSort = userPrefs.selectedSort,
                     favoriteAppIds = userPrefs.favoriteAppIds,
                     favoritesOnly = favoritesOnly,
-                    downloadedVersions = userPrefs.downloadedVersions,
-                    appsWithUpdates = appsWithUpdates,
-                    storeSelfUpdateApp = storeSelfUpdateApp,
+                    installedAppsMap = installedAppsMap,
+                    completedApkByAppId = completedApkByAppId,
+                    installingAppIds = installingAppIds,
                     activeDownloadProgressMap = activeProgressByVersionId,
                     onSearchChange = { viewModel.setSearchQuery(it) },
                     onSortSelect = { viewModel.selectSort(it) },
@@ -586,6 +684,18 @@ private fun StoreShell(
                     onToggleFavorite = handleToggleFavorite,
                     onAppClick = { app -> navigateToAppDetail(app.id) },
                     onDownloadClick = downloadLatestOf,
+                    onOpenInstalledApp = { pkg -> viewModel.openInstalledApp(context, pkg) },
+                    onInstallApk = { item ->
+                        val pkg = item.packageName.ifBlank { appsById[item.appId]?.packageName.orEmpty() }
+                        viewModel.installDownloadedApk(
+                            context = context,
+                            localFilePath = item.localFilePath,
+                            packageName = pkg,
+                            appId = item.appId,
+                            downloadId = item.id,
+                            appName = item.appName
+                        )
+                    },
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)

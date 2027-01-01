@@ -16,8 +16,14 @@ import com.example.data.AppUpdateCheckState
 import com.example.data.AppUpdateManager
 import com.example.data.AppUpdateReleaseInfo
 import com.example.data.GitHubRepoFetcher
+import com.example.data.InstalledAppManager
+import com.example.data.MediaAndApkProcessor
+import com.example.service.AutoInstallAccessibilityService
+import com.example.service.AutoInstallCoordinator
+import com.example.ui.screens.SettingsAutoInstallSection
 import com.example.ui.screens.SettingsUpdatesSection
 import com.example.ui.theme.MrAliStoreTheme
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -228,5 +234,91 @@ class AppUpdateManagerTest {
         assertTrue(v11 > v10)
         assertTrue(v110 > v11)
         assertTrue(v20 > v110)
+    }
+
+    @Test
+    fun `InstalledAppManager isUpdateAvailable prevents false positives and detects real updates`() {
+        // Real newer semantic version
+        assertTrue(InstalledAppManager.isUpdateAvailable("1.1", 2L, "1.2", 3L))
+        assertTrue(InstalledAppManager.isUpdateAvailable("1.2", 3L, "1.10", 11L))
+
+        // Equal semantic version with GitHub-derived monotonic versionCode -> NOT an update
+        val derived = GitHubRepoFetcher.deriveMonotonicVersionCode("1.2")
+        assertFalse(InstalledAppManager.isUpdateAvailable("1.2", 3L, "1.2", derived))
+
+        // Downgrade -> NOT an update
+        assertFalse(InstalledAppManager.isUpdateAvailable("2.0", 20L, "1.9", 19L))
+
+        // Same versionName, higher genuine versionCode -> update
+        assertTrue(InstalledAppManager.isUpdateAvailable("1.2", 3L, "1.2", 4L))
+    }
+
+    @Test
+    fun `AutoInstallCoordinator arms, disarms, and deletes tracked APKs`() {
+        AutoInstallCoordinator.disarm()
+        assertFalse(AutoInstallCoordinator.isArmed())
+
+        AutoInstallCoordinator.armAutoInstallWindow(30_000L)
+        assertTrue(AutoInstallCoordinator.isArmed())
+
+        AutoInstallCoordinator.disarm()
+        assertFalse(AutoInstallCoordinator.isArmed())
+
+        val tempApk = File.createTempFile("mrali_test_", ".apk")
+        assertTrue(tempApk.exists())
+        AutoInstallCoordinator.trackDownloadedApkForPackage("com.test.sample", tempApk.absolutePath)
+
+        val deleted = AutoInstallCoordinator.consumeAndDeleteTrackedApks("com.test.sample")
+        assertEquals(1, deleted.size)
+        assertFalse(tempApk.exists())
+    }
+
+    @Test
+    fun `SettingsAutoInstallSection toggles auto-install and nested delete-after-install switches`() {
+        var autoInstall = false
+        var deleteAfter = false
+
+        composeRule.setContent {
+            MrAliStoreTheme {
+                SettingsAutoInstallSection(
+                    autoInstallEnabled = autoInstall,
+                    deleteApkAfterInstall = deleteAfter,
+                    onToggleAutoInstall = { autoInstall = it },
+                    onToggleDeleteAfterInstall = { deleteAfter = it },
+                    onMessage = {}
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_auto_install_section").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_auto_install_switch").performClick()
+        assertTrue(autoInstall)
+
+        composeRule.onNodeWithTag("settings_delete_after_install_switch").performClick()
+        assertTrue(deleteAfter)
+    }
+
+    @Test
+    fun `AutoInstallAccessibilityService normalizes bidi Arabic and English installer labels`() {
+        assertEquals("تثبيت", AutoInstallAccessibilityService.normalizeButtonLabel("\u200Fتثبيت\u200E "))
+        assertEquals("install", AutoInstallAccessibilityService.normalizeButtonLabel("  \uFEFFInstall  "))
+        assertEquals("تحديث", AutoInstallAccessibilityService.normalizeButtonLabel("\u061Cتحديث"))
+        assertEquals("install anyway", AutoInstallAccessibilityService.normalizeButtonLabel("Install   anyway"))
+    }
+
+    @Test
+    fun `MediaAndApkProcessor produces stable Coil cache keys and reuses cached bytes`() {
+        val sampleDataUri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        val key1 = MediaAndApkProcessor.coilCacheKey(sampleDataUri)
+        val key2 = MediaAndApkProcessor.coilCacheKey(sampleDataUri)
+        assertNotNull(key1)
+        assertEquals(key1, key2)
+
+        val decodedFirst = MediaAndApkProcessor.toCoilModel(sampleDataUri) as? ByteArray
+        val decodedSecond = MediaAndApkProcessor.getCachedCoilModel(sampleDataUri) as? ByteArray
+        assertNotNull(decodedFirst)
+        assertNotNull(decodedSecond)
+        assertTrue(decodedFirst === decodedSecond)
     }
 }

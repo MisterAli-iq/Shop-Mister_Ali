@@ -48,37 +48,37 @@ object FavoriteUpdateNotifier {
     ): Boolean {
         // 1. Check self-app directly
         if (app.storeSelfApp || app.packageName.equals(BuildConfig.APPLICATION_ID, ignoreCase = true)) {
-            return app.latestVersionCode > BuildConfig.VERSION_CODE.toLong() ||
-                StoreConfig.compareSemanticVersions(app.latestVersionName, BuildConfig.VERSION_NAME) > 0
+            return InstalledAppManager.isUpdateAvailable(
+                installedVersionName = BuildConfig.VERSION_NAME,
+                installedVersionCode = BuildConfig.VERSION_CODE.toLong(),
+                remoteVersionName = app.latestVersionName,
+                remoteVersionCode = app.latestVersionCode
+            )
         }
 
         // 2. Check installed package directly if packageName is known & visible
         if (app.packageName.isNotBlank()) {
-            val installedInfo = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    context.packageManager.getPackageInfo(
-                        app.packageName,
-                        PackageManager.PackageInfoFlags.of(0L)
-                    )
-                } else {
-                    @Suppress("DEPRECATION")
-                    context.packageManager.getPackageInfo(app.packageName, 0)
-                }
-            }.getOrNull()
-
+            val installedInfo = InstalledAppManager.getInstalledAppInfo(context, app.packageName)
             if (installedInfo != null) {
-                val installedCode = PackageInfoCompat.getLongVersionCode(installedInfo)
-                val installedVerName = installedInfo.versionName.orEmpty()
-                return app.latestVersionCode > installedCode ||
-                    (installedVerName.isNotBlank() &&
-                        StoreConfig.compareSemanticVersions(app.latestVersionName, installedVerName) > 0)
+                return InstalledAppManager.isUpdateAvailable(
+                    installedVersionName = installedInfo.versionName,
+                    installedVersionCode = installedInfo.versionCode,
+                    remoteVersionName = app.latestVersionName,
+                    remoteVersionCode = app.latestVersionCode
+                )
             }
+            // Package name is known and NOT installed on device -> do not notify
+            return false
         }
 
-        // 3. Fallback to verified store download/install history on this device
+        // 3. Fallback when packageName is absent: check verified store download history
         if (localRecord != null) {
-            return app.latestVersionCode > localRecord.versionCode ||
-                StoreConfig.compareSemanticVersions(app.latestVersionName, localRecord.versionName) > 0
+            return InstalledAppManager.isUpdateAvailable(
+                installedVersionName = localRecord.versionName,
+                installedVersionCode = localRecord.versionCode,
+                remoteVersionName = app.latestVersionName,
+                remoteVersionCode = app.latestVersionCode
+            )
         }
 
         return false
